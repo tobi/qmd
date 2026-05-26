@@ -66,15 +66,18 @@ import { qmdHomedir } from "./paths.js";
 import {
   LlamaCpp,
   getDefaultLlamaCpp,
+  getDefaultLLM,
   formatQueryForEmbedding,
   formatDocForEmbedding,
   withLLMSessionForLlm,
   DEFAULT_EMBED_MODEL_URI,
   DEFAULT_RERANK_MODEL_URI,
   DEFAULT_GENERATE_MODEL_URI,
+  type LLM,
   type RerankDocument,
   type ILLMSession,
 } from "./llm.js";
+import { RemoteLLM } from "./llm-remote.js";
 import type {
   NamedCollection,
   Collection,
@@ -197,11 +200,30 @@ export function getEmbeddingFingerprint(model: string = DEFAULT_EMBED_MODEL): st
 }
 
 /**
- * Get the LlamaCpp instance for a store — prefers the store's own instance,
- * falls back to the global singleton.
+ * Get the LLM instance for a store — prefers the store's own instance, falls
+ * back to the polymorphic global default (LlamaCpp locally, RemoteLLM when
+ * QMD_REMOTE_URL is set).
  */
-function getLlm(store: Store): LlamaCpp {
-  return store.llm ?? getDefaultLlamaCpp();
+function getLlm(store: Store): LLM {
+  return store.llm ?? getDefaultLLM();
+}
+
+/**
+ * Narrow an LLM to LlamaCpp for paths that genuinely need the local engine
+ * (session management with detokenize, device info). Accepts a real LlamaCpp
+ * unconditionally; refuses with a clear message when the active LLM is
+ * RemoteLLM so the user knows which operations don't yet route through
+ * `qmd serve`; otherwise casts through, since test fixtures routinely pass
+ * duck-typed mocks that satisfy neither type.
+ */
+function requireLlamaCpp(llm: LLM, op: string): LlamaCpp {
+  if (llm instanceof LlamaCpp) return llm;
+  if (llm instanceof RemoteLLM) {
+    throw new Error(
+      `${op} requires a local LlamaCpp backend; QMD_REMOTE_URL routes that operation through 'qmd serve', which does not yet support it.`,
+    );
+  }
+  return llm as LlamaCpp;
 }
 
 // =============================================================================
@@ -1751,7 +1773,7 @@ export type Store = {
   db: Database;
   dbPath: string;
   /** Optional LLM instance for this store (overrides the global singleton). Can be LlamaCpp or RemoteLLM. */
-  llm?: LlamaCpp;
+  llm?: LLM;
   close: () => void;
   ensureVecTable: (dimensions: number) => void;
 
@@ -2777,7 +2799,7 @@ async function embedWithIndexLockHeld(
 ): Promise<EmbedResult> {
   const { maxDocsPerBatch, maxBatchBytes } = batchOptions;
   const db = store.db;
-  const llm = getLlm(store);
+  const llm = requireLlamaCpp(getLlm(store), "qmd embed");
   const model = options?.model ?? llm.embedModelName ?? DEFAULT_EMBED_MODEL;
   const fingerprint = getEmbeddingFingerprint(model);
   const now = new Date().toISOString();
@@ -3510,7 +3532,7 @@ export async function maybeAdoptLegacyEmbeddingFingerprint(store: Store, model: 
 
   const expectedHashSeq = `${sample.hash}_${sample.seq}`;
   const title = extractTitle(sample.body, sample.path);
-  const llm = getLlm(store);
+  const llm = requireLlamaCpp(getLlm(store), "embedding fingerprint adoption");
 
   return await withLLMSessionForLlm(llm, async (session) => {
     const chunks = await chunkDocumentByTokensWithLlm(
@@ -5607,7 +5629,7 @@ function assertRemoteEmbeddingBoundary(db: Database, model: string, collectionNa
   if (foreign) throw new Error("Vector space mismatch; re-embed the selected collections with the configured model");
 }
 
-export async function searchVec(db: Database, query: string, model: string, limit: number = 20, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], llm?: LlamaCpp, filter?: MetadataFilter): Promise<SearchResult[]> {
+export async function searchVec(db: Database, query: string, model: string, limit: number = 20, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], llm?: LLM, filter?: MetadataFilter): Promise<SearchResult[]> {
   if (!hasVectorIndex(db)) return [];
   // No read transaction spans HTTP. Fail before paying for a query, then
   // recheck after the await in the SAME snapshot as KNN and document resolution.
@@ -5689,12 +5711,12 @@ function searchVecSnapshot(db: Database, embedding: number[], limit: number, col
 // Embeddings
 // =============================================================================
 
-async function getEmbedding(text: string, model: string, isQuery: boolean, session?: ILLMSession, llmOverride?: LlamaCpp): Promise<number[] | null> {
+async function getEmbedding(text: string, model: string, isQuery: boolean, session?: ILLMSession, llmOverride?: LLM): Promise<number[] | null> {
   // Format text using the appropriate prompt template
   const formattedText = isQuery ? formatQueryForEmbedding(text, model) : formatDocForEmbedding(text, undefined, model);
   const result = session
     ? await session.embed(formattedText, { model, isQuery })
-    : await (llmOverride ?? getDefaultLlamaCpp()).embed(formattedText, { model, isQuery });
+    : await (llmOverride ?? getDefaultLLM()).embed(formattedText, { model, isQuery });
   return result?.embedding || null;
 }
 
@@ -5925,7 +5947,7 @@ function uniqueExpansions(expansions: ExpandedQuery[]): ExpandedQuery[] {
   });
 }
 
-export async function expandQuery(query: string, model: string = DEFAULT_QUERY_MODEL, db: Database, llmOverride?: LlamaCpp): Promise<ExpandedQuery[]> {
+export async function expandQuery(query: string, model: string = DEFAULT_QUERY_MODEL, db: Database, llmOverride?: LLM): Promise<ExpandedQuery[]> {
   // Check cache first — stored as JSON preserving types. Intent is
   // deliberately absent from both the cache key and the generation call:
   // feeding caller intent to the expansion model contaminates sub-queries
@@ -5949,7 +5971,7 @@ export async function expandQuery(query: string, model: string = DEFAULT_QUERY_M
     }
   }
 
-  const llm = llmOverride ?? getDefaultLlamaCpp();
+  const llm = llmOverride ?? getDefaultLLM();
   // Note: LlamaCpp uses hardcoded model, model parameter is ignored
   const results = await llm.expandQuery(query);
 
@@ -5980,13 +6002,13 @@ export function deleteExpansionCacheEntry(db: Database, query: string, model: st
 // Reranking
 // =============================================================================
 
-export async function rerank(query: string, documents: { file: string; text: string }[], model: string = DEFAULT_RERANK_MODEL, db: Database, intent?: string, llmOverride?: LlamaCpp, signal?: AbortSignal): Promise<{ file: string; score: number }[]> {
+export async function rerank(query: string, documents: { file: string; text: string }[], model: string = DEFAULT_RERANK_MODEL, db: Database, intent?: string, llmOverride?: LLM, signal?: AbortSignal): Promise<{ file: string; score: number }[]> {
   signal?.throwIfAborted();
   // Snapshot cache inputs too: caller mutation during HTTP must not change keys.
   documents = documents.map(doc => ({ file: doc.file, text: doc.text }));
   // Prepend intent to rerank query so the reranker scores with domain context
   const rerankQuery = intent ? `${intent}\n\n${query}` : query;
-  const llm = llmOverride ?? getDefaultLlamaCpp();
+  const llm = llmOverride ?? getDefaultLLM();
   // Prefer the LLM instance's resolved identity so a models.rerank swap cannot
   // reuse another model's cache entries (#764).
   const cacheModel = llm.rerankModelName ?? model;
@@ -6014,7 +6036,7 @@ export async function rerank(query: string, documents: { file: string; text: str
   if (uncachedDocsByChunk.size > 0) {
     const uncachedDocs = [...uncachedDocsByChunk.values()];
     const callOptions = signal ? { model: cacheModel, signal } : { model: cacheModel };
-    const rerankResult = cacheModel.startsWith("remote-typesafe:")
+    const rerankResult = cacheModel.startsWith("remote-typesafe:") && llm instanceof LlamaCpp
       ? await withLLMSessionForLlm(llm, session => session.rerank(rerankQuery, uncachedDocs, callOptions), { signal, name: "rerank" })
       : await llm.rerank(rerankQuery, uncachedDocs, callOptions);
     signal?.throwIfAborted();
@@ -7033,7 +7055,7 @@ export async function hybridQuery(
 
     // Batch embed all vector queries in a single call
     const llm = getLlm(store);
-    const embedModel = llm.embedModelName;
+    const embedModel = llm.embedModelName ?? DEFAULT_EMBED_MODEL;
     assertRemoteEmbeddingBoundary(store.db, embedModel, collection, filter);
     const textsToEmbed = vecQueries.map(q => formatQueryForEmbedding(q.text, embedModel));
     hooks?.onEmbedStart?.(textsToEmbed.length);
@@ -7306,7 +7328,7 @@ export async function vectorSearchQuery(
   options?.hooks?.onExpand?.(query, vecExpanded, Date.now() - expandStart);
 
   // Run original + vec/hyde expanded through vector, sequentially — concurrent embed() hangs
-  const embedModel = getLlm(store).embedModelName;
+  const embedModel = getLlm(store).embedModelName ?? DEFAULT_EMBED_MODEL;
   const queryTexts = [query, ...vecExpanded.map(q => q.query)];
   const allResults = new Map<string, VectorSearchResult>();
   for (const q of queryTexts) {
@@ -7451,7 +7473,7 @@ export async function structuredSearch(
     );
     if (vecSearches.length > 0) {
       const llm = getLlm(store);
-      const embedModel = llm.embedModelName;
+      const embedModel = llm.embedModelName ?? DEFAULT_EMBED_MODEL;
       assertRemoteEmbeddingBoundary(store.db, embedModel, collections, filter);
       const textsToEmbed = vecSearches.map(s => formatQueryForEmbedding(s.query, embedModel));
       hooks?.onEmbedStart?.(textsToEmbed.length);

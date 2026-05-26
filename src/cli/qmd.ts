@@ -206,22 +206,31 @@ function getStore(): ReturnType<typeof createStore> {
       store = createStore(storeDbPathOverride);
       return store;
     }
-    // Untrusted project-local custom model URIs/options must not be loaded;
-    // status still displays the YAML values via resolveModelsForCli (#889).
-    const trusted = localConfigIsFullyTrusted();
-    const modelsForLlm = trusted ? activeModels : resolveModels();
-    const llm = new LlamaCpp({
-      embedModel: modelsForLlm.embed,
-      embedOptions: trusted ? config.models?.embedOptions : undefined,
-      generateModel: modelsForLlm.generate,
-      rerankModel: modelsForLlm.rerank,
-      rerankOptions: trusted ? config.models?.rerankOptions : undefined,
-    });
+    // Constructing a local LlamaCpp would defeat QMD_REMOTE_URL by reloading
+    // models the daemon already holds, allocating VRAM the user explicitly
+    // delegated to `qmd serve`. Leaving store.llm unset routes the store
+    // layer through getDefaultLLM's remote client.
+    let llm: LlamaCpp | null = null;
+    if (!process.env.QMD_REMOTE_URL) {
+      // Untrusted project-local custom model URIs/options must not be loaded;
+      // status still displays the YAML values via resolveModelsForCli (#889).
+      const trusted = localConfigIsFullyTrusted();
+      const modelsForLlm = trusted ? activeModels : resolveModels();
+      llm = new LlamaCpp({
+        embedModel: modelsForLlm.embed,
+        embedOptions: trusted ? config.models?.embedOptions : undefined,
+        generateModel: modelsForLlm.generate,
+        rerankModel: modelsForLlm.rerank,
+        rerankOptions: trusted ? config.models?.rerankOptions : undefined,
+      });
+    }
     store = createStore(storeDbPathOverride);
     // Sync YAML config into SQLite store_collections so store.ts reads from DB.
     withConfigLocked((fresh) => syncConfigToDb(store!.db, fresh));
-    setDefaultLlamaCpp(llm);
-    store.llm = llm;
+    if (llm) {
+      setDefaultLlamaCpp(llm);
+      store.llm = llm;
+    }
   }
   return store;
 }
@@ -2508,7 +2517,7 @@ async function vectorIndex(
   batchOptions?: { maxDocsPerBatch?: number; maxBatchBytes?: number; chunkStrategy?: ChunkStrategy; collection?: string; maxDurationMs?: number },
 ): Promise<void> {
   const storeInstance = getStore();
-  if (isRemoteEmbedModel(model)) model = storeInstance.llm!.embedModelName;
+  if (isRemoteEmbedModel(model)) model = storeInstance.llm?.embedModelName ?? model;
 
 
   try {
@@ -4786,6 +4795,10 @@ if (isMain) {
   // Configure remote model server if --remote-url is set or QMD_REMOTE_URL env var
   const remoteUrl = (cli.values["remote-url"] as string) || process.env.QMD_REMOTE_URL;
   if (remoteUrl && cli.command !== "serve") {
+    // Reflect --remote-url into the environment so downstream lookups (e.g.
+    // getStore's local-LlamaCpp guard, getDefaultLLM's auto-detect fallback)
+    // share one source of truth regardless of which entry point they came in.
+    process.env.QMD_REMOTE_URL = remoteUrl;
     setDefaultLLM(new RemoteLLM({ serverUrl: remoteUrl }));
   }
 
