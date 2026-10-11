@@ -73,10 +73,13 @@ import {
   type EmbedProgress,
   type EmbedResult,
   type ChunkStrategy,
+  DEFAULT_EMBED_MODEL,
 } from "./store.js";
 import {
   LlamaCpp,
   withLLMSessionForLlm,
+  getDefaultLLM,
+  type LLM,
 } from "./llm.js";
 export { RemoteEmbedder } from "./remote-embed.js";
 export type { RemoteEmbedOptions } from "./remote-embed.js";
@@ -694,7 +697,8 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
 
   // Create a per-store LlamaCpp instance — lazy-loads models on first use,
   // auto-unloads after 5 min inactivity to free VRAM.
-  const llm = new LlamaCpp({
+  // With QMD_REMOTE_URL, use the shared `qmd serve` models (RemoteQMD) instead of a private copy per store.
+  const llm: LLM = process.env.QMD_REMOTE_URL ? getDefaultLLM() : new LlamaCpp({
     embedModel: configuredConfig?.models?.embed,
     embedOptions: configuredConfig?.models?.embedOptions,
     generateModel: configuredConfig?.models?.generate,
@@ -812,7 +816,7 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
     searchVector: (q, opts) => admit("searchVector", async () => {
       const filter = opts?.filter === undefined ? undefined : parseMetadataFilter(opts.filter);
       return withLLMSessionForLlm(llm, session =>
-        internal.searchVec(q, llm.embedModelName, opts?.limit, opts?.collection, session, undefined, filter),
+        internal.searchVec(q, llm.embedModelName ?? DEFAULT_EMBED_MODEL, opts?.limit, opts?.collection, session, undefined, filter),
         { signal: opts?.signal, name: "searchVector" });
     }),
     expandQuery: (q) => admit("expandQuery", async () => internal.expandQuery(q)),
