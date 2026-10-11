@@ -815,6 +815,7 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
     }),
     searchVector: (q, opts) => admit("searchVector", async () => {
       const filter = opts?.filter === undefined ? undefined : parseMetadataFilter(opts.filter);
+      await llm.ready?.();
       return withLLMSessionForLlm(llm, session =>
         internal.searchVec(q, llm.embedModelName ?? DEFAULT_EMBED_MODEL, opts?.limit, opts?.collection, session, undefined, filter),
         { signal: opts?.signal, name: "searchVector" });
