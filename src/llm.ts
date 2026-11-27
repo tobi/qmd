@@ -2440,7 +2440,7 @@ export class LlamaCpp implements LLM {
    * caller's null-return contract absorbs the failure on retry.
    */
   private async disposeEmbedContexts(): Promise<void> {
-    if (this.disposed) return;
+    if (this.lifecycle.isTerminal) return;
     const contexts = this.embedContexts;
     this.embedContexts = [];
     this.embedContextsCreatePromise = null;
@@ -2456,7 +2456,7 @@ export class LlamaCpp implements LLM {
    * pays a one-time reload cost (~200 ms from a hot disk cache).
    */
   private async disposeEmbedModel(): Promise<void> {
-    if (this.disposed) return;
+    if (this.lifecycle.isTerminal) return;
     await this.disposeEmbedContexts();
     const model = this.embedModel;
     this.embedModel = null;
