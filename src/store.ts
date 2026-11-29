@@ -3311,15 +3311,15 @@ export type HybridQueryExplain = {
   vectorScores: number[];
   rrf: {
     rank: number;          // Rank after RRF fusion (1-indexed)
-    positionScore: number; // 1 / rank used in position-aware blending
-    weight: number;        // Position-aware RRF weight (0.75 / 0.60 / 0.40)
+    positionScore: number; // RRF position term: 1/(k + rank) when reranked, 1/rank without rerank
     baseScore: number;
     topRankBonus: number;
     totalScore: number;
     contributions: RRFContributionTrace[];
   };
   rerankScore: number;
-  blendedScore: number;
+  rerankRank: number;      // Rank by reranker score (1-indexed, ties broken by RRF rank; 0 without rerank)
+  blendedScore: number;    // Normalized rank fusion score in (0, 1]
 };
 
 /**
@@ -6926,6 +6926,113 @@ export function getHybridRrfWeights(rankedListMeta: RankedListMeta[]): number[] 
   return rankedListMeta.map(meta => meta.queryType === "original" ? 2.0 : 1.0);
 }
 
+export const RERANK_FUSION_K = 60;
+
+export type RerankFusionEntry = {
+  rrfRank: number;
+  rerankRank: number;
+  positionScore: number;
+  score: number;
+};
+
+/**
+ * Fuse the RRF retrieval order with the reranker order by rank:
+ * 1/(k + rrfRank) + 1/(k + rerankRank), normalized by the best case 2/(k + 1).
+ * Rank-based, so it is monotonic in both orders and independent of how the
+ * reranker's scores are calibrated.
+ */
+export function fuseRerankRanks(
+  reranked: { file: string; score: number }[],
+  rrfRankMap: Map<string, number>,
+  candidateLimit: number,
+): Map<string, RerankFusionEntry> {
+  const rrfRankOf = (file: string) => rrfRankMap.get(file) || candidateLimit;
+  const byRerank = [...reranked].sort(
+    (a, b) => b.score - a.score || rrfRankOf(a.file) - rrfRankOf(b.file),
+  );
+  const fusion = new Map<string, RerankFusionEntry>();
+  byRerank.forEach((r, i) => {
+    const rrfRank = rrfRankOf(r.file);
+    const rerankRank = i + 1;
+    const positionScore = 1 / (RERANK_FUSION_K + rrfRank);
+    const score = (positionScore + 1 / (RERANK_FUSION_K + rerankRank)) / (2 / (RERANK_FUSION_K + 1));
+    fusion.set(r.file, { rrfRank, rerankRank, positionScore, score });
+  });
+  return fusion;
+}
+
+/**
+ * Combine RRF candidates with reranker outputs via rank fusion, attach explain
+ * traces when requested, deduplicate by file, filter by minScore, and slice.
+ */
+function finalizeRerankedResults(
+  store: Store,
+  candidates: RankedResult[],
+  reranked: { file: string; score: number }[],
+  docChunkMap: Map<string, { chunks: { text: string; pos: number }[]; bestIdx: number }>,
+  rrfTraceByFile: Map<string, RRFScoreTrace> | null,
+  docidMap: Map<string, string>,
+  candidateLimit: number,
+  minScore: number,
+  limit: number,
+  explain: boolean,
+): HybridQueryResult[] {
+  const candidateMap = new Map(candidates.map(c => [c.file, {
+    displayPath: c.displayPath, title: c.title, body: c.body,
+  }]));
+  const rrfRankMap = new Map(candidates.map((c, i) => [c.file, i + 1]));
+  const fusion = fuseRerankRanks(reranked, rrfRankMap, candidateLimit);
+
+  const blended = reranked.map(r => {
+    const { rrfRank, rerankRank, positionScore, score: blendedScore } = fusion.get(r.file)!;
+    const candidate = candidateMap.get(r.file);
+    const chunkInfo = docChunkMap.get(r.file);
+    const bestIdx = chunkInfo?.bestIdx ?? 0;
+    const bestChunk = chunkInfo?.chunks[bestIdx]?.text || candidate?.body || "";
+    const bestChunkPos = chunkInfo?.chunks[bestIdx]?.pos || 0;
+    const trace = rrfTraceByFile?.get(r.file);
+    const explainData: HybridQueryExplain | undefined = explain ? {
+      ftsScores: trace?.contributions.filter(c => c.source === "fts").map(c => c.backendScore) ?? [],
+      vectorScores: trace?.contributions.filter(c => c.source === "vec").map(c => c.backendScore) ?? [],
+      rrf: {
+        rank: rrfRank,
+        positionScore,
+        baseScore: trace?.baseScore ?? 0,
+        topRankBonus: trace?.topRankBonus ?? 0,
+        totalScore: trace?.totalScore ?? 0,
+        contributions: trace?.contributions ?? [],
+      },
+      rerankScore: r.score,
+      rerankRank,
+      blendedScore,
+    } : undefined;
+
+    return {
+      file: r.file,
+      displayPath: candidate?.displayPath || "",
+      title: candidate?.title || "",
+      body: candidate?.body || "",
+      bestChunk,
+      bestChunkPos,
+      score: blendedScore,
+      context: store.getContextForFile(r.file),
+      docid: docidMap.get(r.file) || "",
+      ...(explainData ? { explain: explainData } : {}),
+    };
+  }).sort((a, b) => b.score - a.score || fusion.get(a.file)!.rrfRank - fusion.get(b.file)!.rrfRank);
+
+  const seenFiles = new Set<string>();
+  const finalResults = blended
+    .filter(r => {
+      if (seenFiles.has(r.file)) return false;
+      seenFiles.add(r.file);
+      return true;
+    })
+    .filter(r => r.score >= minScore)
+    .slice(0, limit);
+  return attachResultMetadata(store.db, finalResults);
+}
+
 /**
  * Hybrid search: BM25 + vector + query expansion + RRF + chunked reranking.
  *
@@ -6936,7 +7043,7 @@ export function getHybridRrfWeights(rankedListMeta: RankedListMeta[]): number[] 
  * 4. RRF fusion → slice to candidateLimit
  * 5. chunkDocument() + keyword-best-chunk selection
  * 6. rerank on chunks (NOT full bodies — O(tokens) trap)
- * 7. Position-aware score blending (RRF rank × reranker score)
+ * 7. Rank fusion of RRF and reranker orders
  * 8. Dedup by file, filter by minScore, slice to limit
  */
 export async function hybridQuery(
@@ -7139,13 +7246,13 @@ export async function hybridQuery(
           rrf: {
             rank: rrfRank,
             positionScore: rrfScore,
-            weight: 1.0,
             baseScore: trace?.baseScore ?? 0,
             topRankBonus: trace?.topRankBonus ?? 0,
             totalScore: trace?.totalScore ?? 0,
             contributions: trace?.contributions ?? [],
           },
           rerankScore: 0,
+          rerankRank: 0,
           blendedScore: rrfScore,
         } : undefined;
 
@@ -7189,69 +7296,19 @@ export async function hybridQuery(
   signal?.throwIfAborted();
   hooks?.onRerankDone?.(Date.now() - rerankStart);
 
-  // Step 7: Blend RRF position score with reranker score
-  // Position-aware weights: top retrieval results get more protection from reranker disagreement
-  const candidateMap = new Map(candidates.map(c => [c.file, {
-    displayPath: c.displayPath, title: c.title, body: c.body,
-  }]));
-  const rrfRankMap = new Map(candidates.map((c, i) => [c.file, i + 1]));
-
-  const blended = reranked.map(r => {
-    const rrfRank = rrfRankMap.get(r.file) || candidateLimit;
-    let rrfWeight: number;
-    if (rrfRank <= 3) rrfWeight = 0.75;
-    else if (rrfRank <= 10) rrfWeight = 0.60;
-    else rrfWeight = 0.40;
-    const rrfScore = 1 / rrfRank;
-    const blendedScore = rrfWeight * rrfScore + (1 - rrfWeight) * r.score;
-
-    const candidate = candidateMap.get(r.file);
-    const chunkInfo = docChunkMap.get(r.file);
-    const bestIdx = chunkInfo?.bestIdx ?? 0;
-    const bestChunk = chunkInfo?.chunks[bestIdx]?.text || candidate?.body || "";
-    const bestChunkPos = chunkInfo?.chunks[bestIdx]?.pos || 0;
-    const trace = rrfTraceByFile?.get(r.file);
-    const explainData: HybridQueryExplain | undefined = explain ? {
-      ftsScores: trace?.contributions.filter(c => c.source === "fts").map(c => c.backendScore) ?? [],
-      vectorScores: trace?.contributions.filter(c => c.source === "vec").map(c => c.backendScore) ?? [],
-      rrf: {
-        rank: rrfRank,
-        positionScore: rrfScore,
-        weight: rrfWeight,
-        baseScore: trace?.baseScore ?? 0,
-        topRankBonus: trace?.topRankBonus ?? 0,
-        totalScore: trace?.totalScore ?? 0,
-        contributions: trace?.contributions ?? [],
-      },
-      rerankScore: r.score,
-      blendedScore,
-    } : undefined;
-
-    return {
-      file: r.file,
-      displayPath: candidate?.displayPath || "",
-      title: candidate?.title || "",
-      body: candidate?.body || "",
-      bestChunk,
-      bestChunkPos,
-      score: blendedScore,
-      context: store.getContextForFile(r.file),
-      docid: docidMap.get(r.file) || "",
-      ...(explainData ? { explain: explainData } : {}),
-    };
-  }).sort((a, b) => b.score - a.score);
-
-  // Step 8: Dedup by file (safety net — prevents duplicate output)
-  const seenFiles = new Set<string>();
-  const finalResults = blended
-    .filter(r => {
-      if (seenFiles.has(r.file)) return false;
-      seenFiles.add(r.file);
-      return true;
-    })
-    .filter(r => r.score >= minScore)
-    .slice(0, limit);
-  const results = attachResultMetadata(store.db, finalResults);
+  // Step 7: Fuse RRF rank with reranker rank and finalize results
+  const results = finalizeRerankedResults(
+    store,
+    candidates,
+    reranked,
+    docChunkMap,
+    rrfTraceByFile,
+    docidMap,
+    candidateLimit,
+    minScore,
+    limit,
+    explain,
+  );
   signal?.throwIfAborted();
   return results;
 }
@@ -7369,7 +7426,7 @@ export interface StructuredSearchOptions {
  * 2. RRF fusion across all result lists
  * 3. Chunk documents + keyword-best-chunk selection
  * 4. Rerank on chunks
- * 5. Position-aware score blending
+ * 5. Rank fusion of RRF and reranker orders
  * 6. Dedup, filter, slice
  *
  * This is the recommended endpoint for capable LLMs — they can generate
@@ -7550,13 +7607,13 @@ export async function structuredSearch(
           rrf: {
             rank: rrfRank,
             positionScore: rrfScore,
-            weight: 1.0,
             baseScore: trace?.baseScore ?? 0,
             topRankBonus: trace?.topRankBonus ?? 0,
             totalScore: trace?.totalScore ?? 0,
             contributions: trace?.contributions ?? [],
           },
           rerankScore: 0,
+          rerankRank: 0,
           blendedScore: rrfScore,
         } : undefined;
 
@@ -7600,68 +7657,19 @@ export async function structuredSearch(
   signal?.throwIfAborted();
   hooks?.onRerankDone?.(Date.now() - rerankStart2);
 
-  // Step 6: Blend RRF position score with reranker score
-  const candidateMap = new Map(candidates.map(c => [c.file, {
-    displayPath: c.displayPath, title: c.title, body: c.body,
-  }]));
-  const rrfRankMap = new Map(candidates.map((c, i) => [c.file, i + 1]));
-
-  const blended = reranked.map(r => {
-    const rrfRank = rrfRankMap.get(r.file) || candidateLimit;
-    let rrfWeight: number;
-    if (rrfRank <= 3) rrfWeight = 0.75;
-    else if (rrfRank <= 10) rrfWeight = 0.60;
-    else rrfWeight = 0.40;
-    const rrfScore = 1 / rrfRank;
-    const blendedScore = rrfWeight * rrfScore + (1 - rrfWeight) * r.score;
-
-    const candidate = candidateMap.get(r.file);
-    const chunkInfo = docChunkMap.get(r.file);
-    const bestIdx = chunkInfo?.bestIdx ?? 0;
-    const bestChunk = chunkInfo?.chunks[bestIdx]?.text || candidate?.body || "";
-    const bestChunkPos = chunkInfo?.chunks[bestIdx]?.pos || 0;
-    const trace = rrfTraceByFile?.get(r.file);
-    const explainData: HybridQueryExplain | undefined = explain ? {
-      ftsScores: trace?.contributions.filter(c => c.source === "fts").map(c => c.backendScore) ?? [],
-      vectorScores: trace?.contributions.filter(c => c.source === "vec").map(c => c.backendScore) ?? [],
-      rrf: {
-        rank: rrfRank,
-        positionScore: rrfScore,
-        weight: rrfWeight,
-        baseScore: trace?.baseScore ?? 0,
-        topRankBonus: trace?.topRankBonus ?? 0,
-        totalScore: trace?.totalScore ?? 0,
-        contributions: trace?.contributions ?? [],
-      },
-      rerankScore: r.score,
-      blendedScore,
-    } : undefined;
-
-    return {
-      file: r.file,
-      displayPath: candidate?.displayPath || "",
-      title: candidate?.title || "",
-      body: candidate?.body || "",
-      bestChunk,
-      bestChunkPos,
-      score: blendedScore,
-      context: store.getContextForFile(r.file),
-      docid: docidMap.get(r.file) || "",
-      ...(explainData ? { explain: explainData } : {}),
-    };
-  }).sort((a, b) => b.score - a.score);
-
-  // Step 7: Dedup by file
-  const seenFiles = new Set<string>();
-  const finalResults = blended
-    .filter(r => {
-      if (seenFiles.has(r.file)) return false;
-      seenFiles.add(r.file);
-      return true;
-    })
-    .filter(r => r.score >= minScore)
-    .slice(0, limit);
-  const results = attachResultMetadata(store.db, finalResults);
+  // Step 6: Fuse RRF rank with reranker rank and finalize results
+  const results = finalizeRerankedResults(
+    store,
+    candidates,
+    reranked,
+    docChunkMap,
+    rrfTraceByFile,
+    docidMap,
+    candidateLimit,
+    minScore,
+    limit,
+    explain,
+  );
   signal?.throwIfAborted();
   return results;
 }

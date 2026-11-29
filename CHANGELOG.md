@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Replace the position-aware RRF/reranker score blend with normalized rank fusion (`1/(60 + rrfRank) + 1/(60 + rerankRank)`) in `hybridQuery` and `structuredSearch`. Remove `HybridQueryExplain.rrf.weight` and add `HybridQueryExplain.rerankRank`.
+
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
