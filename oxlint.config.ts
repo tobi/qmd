@@ -22,6 +22,7 @@ export default defineConfig({
     ".claude/**",
     ".claude-plugin/**",
     ".codex/**",
+    ".codex-plugin/**",
     ".continue/**",
     ".cursor/**",
     ".gemini/**",
