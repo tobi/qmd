@@ -1,29 +1,45 @@
 {
-	"name": "qmd",
-	"owner": {
-		"name": "tobi",
-		"email": "tobi@lutke.com"
-	},
-	"plugins": [
-		{
-			"name": "qmd",
-			"source": "./skills",
-			"description": "Search and retrieve documents from local markdown files.",
-			"version": "2.9.0",
-			"author": {
-				"name": "tobi",
-				"email": "tobi@lutke.com"
-			},
-			"repository": "https://github.com/tobi/qmd",
-			"license": "MIT",
-			"keywords": ["markdown", "search", "qmd"],
-			"skills": ["./qmd", "./release"],
-			"mcpServers": {
-				"qmd": {
-					"command": "qmd",
-					"args": ["mcp"]
-				}
-			}
-		}
-	]
+  "name": "qmd",
+  "description": "Agent skills marketplace for QMD — on-device hybrid search for markdown knowledge bases",
+  "owner": {
+    "name": "tobi",
+    "email": "tobi@lutke.com"
+  },
+  "plugins": [
+    {
+      "name": "qmd",
+      "displayName": "QMD",
+      "source": "./",
+      "description": "Search and retrieve documents from local markdown knowledge bases with BM25, vector search, and on-device reranking.",
+      "version": "2.9.0",
+      "author": {
+        "name": "tobi",
+        "email": "tobi@lutke.com"
+      },
+      "repository": "https://github.com/tobi/qmd",
+      "license": "MIT",
+      "category": "productivity",
+      "keywords": [
+        "markdown",
+        "search",
+        "qmd",
+        "rag",
+        "mcp",
+        "bm25",
+        "embeddings",
+        "agent-skills"
+      ],
+      "skills": [
+        "./skills/qmd",
+        "./skills/release",
+        "./skills/contribute"
+      ],
+      "mcpServers": {
+        "qmd": {
+          "command": "qmd",
+          "args": ["mcp"]
+        }
+      }
+    }
+  ]
 }

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changes
+
+- Agent skills marketplace: add `.agents/plugins/marketplace.json` (agent-agnostic
+  catalog), Codex and Claude plugin manifests, bundled `.mcp.json`, a `contribute`
+  skill, and README install notes. Release stamping covers the new plugin versions.
+
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.

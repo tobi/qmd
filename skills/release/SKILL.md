@@ -37,8 +37,9 @@ When the user triggers `/release <version>`:
 
 5. **Cut the release** — run `scripts/release.sh <version>`. This renames
    `[Unreleased]` → `[X.Y.Z] - date`, inserts a fresh `[Unreleased]`,
-   bumps `package.json` and the plugin version in
-   `.claude-plugin/marketplace.json` (so installed plugins see the update),
+   bumps `package.json` and plugin versions in
+   `.claude-plugin/marketplace.json`, `.claude-plugin/plugin.json`, and
+   `.codex-plugin/plugin.json` (so installed plugins see the update),
    commits, and tags.
 
 6. **Show the final changelog** — print the full `[Unreleased]` +
