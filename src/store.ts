@@ -5154,6 +5154,35 @@ function splitFTS5CompoundTerm(term: string): string[] {
   return term.split(FTS5_SEPARATOR_RUN).map(p => sanitizeFTS5Term(p)).filter(p => p);
 }
 
+const MIN_FTS_PREFIX_LENGTH = 3;
+
+// High-frequency English function words omitted from positive AND chains when
+// content terms remain. Kept separate from INTENT_STOP_WORDS so content words
+// like "notes", "search", "find", "show", and "get" remain searchable.
+const FTS_STOP_WORDS = new Set([
+  "a", "i",
+  "am", "an", "as", "at", "be", "by", "do", "he", "if",
+  "in", "is", "it", "me", "my", "no", "of", "on", "or", "so",
+  "to", "up", "us", "we",
+  "all", "and", "any", "are", "but", "can", "did", "for",
+  "has", "her", "him", "his", "how", "its", "let", "may", "not",
+  "our", "out", "the", "too", "was", "who", "why", "you",
+  "about", "also", "does", "from", "have", "into", "more",
+  "some", "that", "them", "this", "what", "when", "where",
+  "which", "will", "with", "your",
+]);
+
+function shouldUsePrefixMatch(term: string): boolean {
+  if (FTS_STOP_WORDS.has(term)) return false;
+  // FTS5 unicode61 splits apostrophes into adjacent phrase tokens ("can't" -> "can t"),
+  // so trailing `*` would expand into a single-letter prefix scan ("can t"*).
+  if (term.includes("'")) return false;
+  // Likewise unicode61 splits underscores; check the final token segment length.
+  const segments = term.includes("_") ? term.split("_").filter(Boolean) : [term];
+  const lastSegment = segments[segments.length - 1] ?? "";
+  return lastSegment.length >= MIN_FTS_PREFIX_LENGTH && !FTS_STOP_WORDS.has(lastSegment);
+}
+
 /**
  * Parse lex query syntax into FTS5 query.
  *
@@ -5162,7 +5191,12 @@ function splitFTS5CompoundTerm(term: string): string[] {
  * - Negation: -term or -"phrase" → uses FTS5 NOT operator
  * - Terms holding a separator: multi-agent, DEC-0054, gpt-4, 2026.4.10,
  *   src/lib/i18n.ts, @tobilu/qmd → treated as phrases over their parts
- * - Plain terms: term → "term"* (prefix match)
+ * - Plain terms (>= 3 chars, non-stopword, no apostrophe): term → "term"* (prefix match)
+ * - Short terms (< 3 chars), contractions, and all-stopword fallback terms → "term" (exact match)
+ *
+ * Positive function stopwords are omitted from the AND chain whenever non-stopword
+ * terms or phrases are present, falling back to exact-token matching if every
+ * positive term is a stopword.
  *
  * FTS5 NOT is a binary operator: `term1 NOT term2` means "match term1 but not term2".
  * So `-term` only works when there are also positive terms.
@@ -5181,9 +5215,21 @@ function splitFTS5CompoundTerm(term: string): string[] {
  *   "DEC-0054"              → "dec 0054"
  *   src/lib/i18n.ts         → "src lib i18n ts"
  */
-function buildFTS5Query(query: string): string | null {
-  const positive: string[] = [];
+export function buildFTS5Query(query: string): string | null {
+  const unfilteredPositive: string[] = [];
+  const filteredPositive: string[] = [];
   const negative: string[] = [];
+
+  const pushTerm = (ftsTerm: string, negated: boolean, isStopWord = false) => {
+    if (negated) {
+      negative.push(ftsTerm);
+      return;
+    }
+    unfilteredPositive.push(ftsTerm);
+    if (!isStopWord) {
+      filteredPositive.push(ftsTerm);
+    }
+  };
 
   let i = 0;
   const s = query.trim();
@@ -5207,12 +5253,7 @@ function buildFTS5Query(query: string): string | null {
       if (phrase.length > 0) {
         const sanitized = sanitizeFTS5Phrase(phrase);
         if (sanitized) {
-          const ftsPhrase = `"${sanitized}"`;  // Exact phrase, no prefix match
-          if (negated) {
-            negative.push(ftsPhrase);
-          } else {
-            positive.push(ftsPhrase);
-          }
+          pushTerm(`"${sanitized}"`, negated); // Exact phrase, no prefix match
         }
       }
     } else {
@@ -5224,37 +5265,34 @@ function buildFTS5Query(query: string): string | null {
       if (containsCjk(term)) {
         const sanitized = sanitizeFTS5Phrase(term);
         if (sanitized) {
-          const ftsPhrase = `"${sanitized}"`;  // CJK phrase over character tokens
-          if (negated) {
-            negative.push(ftsPhrase);
-          } else {
-            positive.push(ftsPhrase);
-          }
+          pushTerm(`"${sanitized}"`, negated); // CJK phrase over character tokens
         }
       } else {
         // Any separator inside the term (multi-agent, DEC-0054, 2026.4.10,
         // src/lib/i18n.ts, @tobilu/qmd) split it at index time too, so the term
         // has to be matched as the phrase those parts form. A term with no
-        // separator is one part and keeps its prefix match, which is what makes
-        // a plain word still match longer words that start with it.
+        // separator is one part and keeps its prefix match when long enough to
+        // avoid broad dictionary scans, which is what makes a plain word still
+        // match longer words that start with it.
         const parts = splitFTS5CompoundTerm(term);
         if (parts.length > 0) {
-          const ftsTerm = parts.length > 1
-            ? `"${parts.join(' ')}"`   // Phrase match (no prefix)
-            : `"${parts[0]}"*`;        // Prefix match
-          if (negated) {
-            negative.push(ftsTerm);
+          if (parts.length > 1) {
+            pushTerm(`"${parts.join(' ')}"`, negated); // Phrase match (no prefix)
           } else {
-            positive.push(ftsTerm);
+            const single = parts[0]!;
+            const ftsTerm = shouldUsePrefixMatch(single)
+              ? `"${single}"*` // Prefix match
+              : `"${single}"`; // Exact token match
+            pushTerm(ftsTerm, negated, FTS_STOP_WORDS.has(single));
           }
         }
       }
     }
   }
 
-  if (positive.length === 0 && negative.length === 0) return null;
+  const positive = filteredPositive.length > 0 ? filteredPositive : unfilteredPositive;
 
-  // If only negative terms, we can't search (FTS5 NOT is binary)
+  // If only negative terms or empty query, we can't search (FTS5 NOT is binary)
   if (positive.length === 0) return null;
 
   // Join positive terms with AND
