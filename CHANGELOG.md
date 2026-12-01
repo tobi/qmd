@@ -5,6 +5,7 @@
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
+- `qmd update` and `qmd collection add` skip `venv` directories, so a Python virtualenv inside a collection no longer adds its package READMEs and licenses to the index or slows every update. #1028 (thanks @brettdavies)
 
 ## [2.9.0] - 2026-11-17
 
