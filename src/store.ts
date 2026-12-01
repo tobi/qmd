@@ -3652,6 +3652,17 @@ export function countOrphanedContent(db: Database): number {
   return row.c;
 }
 
+/**
+ * True for a vector row (`vr`, its collection joined as `ci`) that no active
+ * document of its collection holds. The unary `+` keeps SQLite off
+ * idx_documents_collection: without ANALYZE statistics it rates that index's
+ * two-column match above idx_documents_hash, then walks every active document
+ * of the collection once per vector row.
+ */
+const VECTOR_ROW_UNHELD_SQL = `NOT EXISTS (
+  SELECT 1 FROM documents d WHERE d.hash = vr.hash AND +d.collection = ci.name AND d.active = 1
+)`;
+
 const ORPHANED_VECTOR_COUNT_SQL = `
   SELECT COUNT(*) as c FROM content_vectors cv
   WHERE NOT EXISTS (
@@ -3705,9 +3716,7 @@ export function cleanupOrphanedVectors(db: Database): number {
       const orphanRows = db.prepare(`
         SELECT vr.id FROM ${VEC_ROWS_TABLE} vr
         JOIN ${VEC_COLLECTION_IDS_TABLE} ci ON ci.id = vr.collection_id
-        WHERE NOT EXISTS (
-          SELECT 1 FROM documents d WHERE d.hash = vr.hash AND d.collection = ci.name AND d.active = 1
-        )
+        WHERE ${VECTOR_ROW_UNHELD_SQL}
       `).all() as { id: number }[];
       const orphanedChunks = (db.prepare(ORPHANED_VECTOR_COUNT_SQL).get() as { c: number }).c;
       if (orphanRows.length === 0 && orphanedChunks === 0) {
@@ -3786,7 +3795,7 @@ function vectorRepackPlan(db: Database, dropOrphans: boolean = false): VecRepack
       FROM ${VEC_ROWS_TABLE} vr
       JOIN ${VEC_COLLECTION_IDS_TABLE} ci ON ci.id = vr.collection_id
       JOIN ${layout.shadow.rowids} r ON r.rowid = vr.id
-      WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.hash = vr.hash AND d.collection = ci.name AND d.active = 1)
+      WHERE ${VECTOR_ROW_UNHELD_SQL}
       GROUP BY r.chunk_id
     `).all() as { chunkId: number; n: number }[];
     for (const row of rows) orphansByChunk.set(row.chunkId, row.n);
