@@ -51,6 +51,14 @@ async function fakeServe(healthDelayMs: number): Promise<{ url: string; embedded
   return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, embedded, server };
 }
 
+/** Drops keep-alive sockets too: Bun's `server.close()` otherwise waits for them to idle out. */
+function closeServe(server: Server): Promise<void> {
+  return new Promise<void>((r) => {
+    server.close(() => r());
+    server.closeAllConnections();
+  });
+}
+
 describe("QMD_REMOTE_URL on the query path", () => {
   const cleanups: (() => Promise<void>)[] = [];
   const originalRemoteUrl = process.env.QMD_REMOTE_URL;
@@ -65,7 +73,7 @@ describe("QMD_REMOTE_URL on the query path", () => {
 
   test("SDK createStore uses RemoteQMD, not a private LlamaCpp, when QMD_REMOTE_URL is set", async () => {
     const serve = await fakeServe(0);
-    cleanups.push(() => new Promise<void>((r) => serve.server.close(() => r())));
+    cleanups.push(() => closeServe(serve.server));
     process.env.QMD_REMOTE_URL = serve.url;
     setDefaultLLM(null);
     const dir = await mkdtemp(join(tmpdir(), "qmd-remote-sdk-"));
@@ -78,7 +86,7 @@ describe("QMD_REMOTE_URL on the query path", () => {
 
   test("vec queries get the server model's prefix even before /health has answered", async () => {
     const serve = await fakeServe(300);
-    cleanups.push(() => new Promise<void>((r) => serve.server.close(() => r())));
+    cleanups.push(() => closeServe(serve.server));
     const dir = await mkdtemp(join(tmpdir(), "qmd-remote-prefix-"));
     const store = createStore(join(dir, "index.sqlite"));
     cleanups.push(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
