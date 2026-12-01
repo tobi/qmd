@@ -54,7 +54,10 @@ async function fakeServe(healthDelayMs: number, port = 0): Promise<{ url: string
   return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, embedded, server };
 }
 
-/** Drops keep-alive sockets too: Bun's `server.close()` otherwise waits for them to idle out. */
+/**
+ * Bun's `server.close()` skips a connection that is mid-request (such as RemoteQMD's
+ * background /health warmup) and then waits about 6 s for it, past bun's 5 s hook timeout.
+ */
 function closeServe(server: Server): Promise<void> {
   return new Promise<void>((r) => {
     server.close(() => r());
