@@ -10,6 +10,7 @@ import type {
   LlamaEmbeddingContext,
   Token as LlamaToken,
 } from "node-llama-cpp";
+import { RemoteQMD } from "./remote-qmd.js";
 
 type StdoutChunk = string | Uint8Array;
 type WriteCallback = (err?: Error | null) => void;
@@ -249,7 +250,7 @@ export type LLMSessionOptions = {
 export interface ILLMSession {
   embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null>;
   embedBatch(texts: string[], options?: EmbedOptions): Promise<(EmbeddingResult | null)[]>;
-  expandQuery(query: string, options?: { context?: string; includeLexical?: boolean }): Promise<Queryable[]>;
+  expandQuery(query: string, options?: { context?: string; includeLexical?: boolean; intent?: string }): Promise<Queryable[]>;
   rerank(query: string, documents: RerankDocument[], options?: RerankOptions): Promise<RerankResult>;
   /** Whether this session is still valid (not released or aborted) */
   readonly isValid: boolean;
@@ -614,6 +615,11 @@ export interface LLM {
   embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null>;
 
   /**
+   * Batch embed multiple texts efficiently
+   */
+  embedBatch(texts: string[], options?: EmbedOptions): Promise<(EmbeddingResult | null)[]>;
+
+  /**
    * Generate text completion
    */
   generate(prompt: string, options?: GenerateOptions): Promise<GenerateResult | null>;
@@ -627,13 +633,40 @@ export interface LLM {
    * Expand a search query into multiple variations for different backends.
    * Returns a list of Queryable objects.
    */
-  expandQuery(query: string, options?: { context?: string, includeLexical?: boolean }): Promise<Queryable[]>;
+  expandQuery(query: string, options?: { context?: string, includeLexical?: boolean, intent?: string }): Promise<Queryable[]>;
 
   /**
    * Rerank documents by relevance to a query
    * Returns list of documents with relevance scores (higher = more relevant)
    */
   rerank(query: string, documents: RerankDocument[], options?: RerankOptions): Promise<RerankResult>;
+
+  /**
+   * Tokenize text using the embedding model's tokenizer.
+   * Returns an array of token IDs (or dummy array of correct length for remote).
+   */
+  tokenize(text: string): Promise<readonly unknown[]>;
+
+  /**
+   * Name of the embed model in use. Optional — local backends know it
+   * synchronously; remote backends may not have it resolved until first
+   * `/health` call. Consumers fall back to `DEFAULT_EMBED_MODEL` when undefined.
+   */
+  readonly embedModelName?: string;
+
+  /** Name of the generation model in use. Same caveats as `embedModelName`. */
+  readonly generateModelName?: string;
+
+  /** Name of the rerank model in use. Same caveats as `embedModelName`. */
+  readonly rerankModelName?: string;
+
+  /**
+   * Optional warm-up hook. Backends that resolve metadata asynchronously
+   * (e.g. RemoteQMD fetching model names from `/health`) implement this so
+   * callers can await first-use readiness before reading `embedModelName`
+   * and friends. Local backends omit it.
+   */
+  ready?(): Promise<void>;
 
   /**
    * Dispose of resources
@@ -1040,7 +1073,7 @@ class LlmResourceLifecycle {
  */
 const llmLifecycles = new WeakMap<object, LlmResourceLifecycle>();
 
-function lifecycleFor(llm: LlamaCpp): LlmResourceLifecycle {
+function lifecycleFor(llm: LLM): LlmResourceLifecycle {
   let lifecycle = llmLifecycles.get(llm);
   if (!lifecycle) {
     lifecycle = new LlmResourceLifecycle();
@@ -2365,14 +2398,14 @@ export class SessionReleasedError extends Error {
  * unload while the lease is held.
  */
 class LLMSession implements ILLMSession {
-  private llm: LlamaCpp;
+  private llm: LLM;
   private lifecycle: LlmResourceLifecycle;
   private released = false;
   private abortController: AbortController;
   private maxDurationTimer: ReturnType<typeof setTimeout> | null = null;
   private name: string;
 
-  private constructor(llm: LlamaCpp, lifecycle: LlmResourceLifecycle, options: LLMSessionOptions = {}) {
+  private constructor(llm: LLM, lifecycle: LlmResourceLifecycle, options: LLMSessionOptions = {}) {
     this.llm = llm;
     this.lifecycle = lifecycle;
     this.name = options.name || "unnamed";
@@ -2390,7 +2423,7 @@ class LLMSession implements ILLMSession {
     }
 
     // Set up max duration timer
-    const maxDuration = options.maxDuration ?? 10 * 60 * 1000; // Default 10 minutes
+    const maxDuration = options.maxDuration ?? 60 * 60 * 1000; // Default 60 minutes (generous for SBC batch operations)
     if (maxDuration > 0) {
       this.maxDurationTimer = setTimeout(() => {
         this.abortController.abort(new Error(`Session "${this.name}" exceeded max duration of ${maxDuration}ms`));
@@ -2405,7 +2438,7 @@ class LLMSession implements ILLMSession {
    * Parks while an idle unload is disposing resources, so a lease is only ever
    * granted on a ready instance, and rejects once the instance terminates.
    */
-  static async open(llm: LlamaCpp, options: LLMSessionOptions = {}): Promise<LLMSession> {
+  static async open(llm: LLM, options: LLMSessionOptions = {}): Promise<LLMSession> {
     const lifecycle = lifecycleFor(llm);
     await lifecycle.acquireSessionLease();
     try {
@@ -2482,7 +2515,7 @@ class LLMSession implements ILLMSession {
 
   async expandQuery(
     query: string,
-    options?: { context?: string; includeLexical?: boolean }
+    options?: { context?: string; includeLexical?: boolean; intent?: string }
   ): Promise<Queryable[]> {
     return this.withOperation(() => this.llm.expandQuery(query, options));
   }
@@ -2501,7 +2534,7 @@ class LLMSession implements ILLMSession {
  * callback throws.
  */
 async function runWithSession<T>(
-  llm: LlamaCpp,
+  llm: LLM,
   fn: (session: ILLMSession) => Promise<T>,
   options?: LLMSessionOptions
 ): Promise<T> {
@@ -2531,7 +2564,7 @@ export async function withLLMSession<T>(
   fn: (session: ILLMSession) => Promise<T>,
   options?: LLMSessionOptions
 ): Promise<T> {
-  return runWithSession(getDefaultLlamaCpp(), fn, options);
+  return runWithSession(getDefaultLLM(), fn, options);
 }
 
 /**
@@ -2542,7 +2575,7 @@ export async function withLLMSession<T>(
  * not unload resources while the session is open.
  */
 export async function withLLMSessionForLlm<T>(
-  llm: LlamaCpp,
+  llm: LLM,
   fn: (session: ILLMSession) => Promise<T>,
   options?: LLMSessionOptions
 ): Promise<T> {
@@ -2622,6 +2655,35 @@ export function isDarwinExitGuardInstalled(): boolean {
 // =============================================================================
 
 let defaultLlamaCpp: LlamaCpp | null = null;
+let defaultLLM: LLM | null = null;
+
+/**
+ * Get the default LLM instance.
+ * If a remote server URL is configured (via QMD_REMOTE_URL or setDefaultLLM),
+ * returns a RemoteQMD; otherwise returns the local LlamaCpp instance.
+ */
+export function getDefaultLLM(): LLM {
+  if (defaultLLM) return defaultLLM;
+  // Auto-detect QMD_REMOTE_URL env var as a safety net —
+  // the CLI sets defaultLLM explicitly, but SDK consumers and
+  // internal callers (e.g. chunkDocumentByTokens) may reach here
+  // without the CLI having run setDefaultLLM first.
+  const remoteUrl = process.env.QMD_REMOTE_URL;
+  if (remoteUrl) {
+    const remote: LLM = new RemoteQMD({ serverUrl: remoteUrl });
+    defaultLLM = remote;
+    return remote;
+  }
+  return getDefaultLlamaCpp();
+}
+
+/**
+ * Set a custom default LLM instance (remote or local).
+ * When set, getDefaultLLM() will return this instead of the local LlamaCpp.
+ */
+export function setDefaultLLM(llm: LLM | null): void {
+  defaultLLM = llm as LLM;
+}
 
 /**
  * Get the default LlamaCpp instance (creates one if needed). The LlamaCpp
@@ -2659,6 +2721,10 @@ export function hasDefaultLlamaCpp(): boolean {
  * Call this before process exit to prevent NAPI crashes.
  */
 export async function disposeDefaultLlamaCpp(): Promise<void> {
+  if (defaultLLM) {
+    await defaultLLM.dispose();
+    defaultLLM = null;
+  }
   if (defaultLlamaCpp) {
     await defaultLlamaCpp.dispose();
     defaultLlamaCpp = null;
