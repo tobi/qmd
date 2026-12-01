@@ -5598,9 +5598,11 @@ function assertRemoteEmbeddingBoundary(db: Database, model: string, collectionNa
     // Local labels and legacy fingerprints keep their existing semantics, but
     // a local query must never rank a remote embedding space (or load ML first).
     // With no remote row in the index, the scan below reads every in-scope
-    // vector row to match nothing; this lookup is one index seek.
+    // vector row to match nothing; this lookup is one index seek. An unreadable
+    // vector table still reaches the scan, whose prepare reports the missing
+    // vec0 module before a query is embedded.
     const remote = db.prepare(`SELECT EXISTS (SELECT 1 FROM content_vectors WHERE model GLOB 'remote-openai:*') AS found`).get<{ found: number }>();
-    if (!remote?.found) return;
+    if (!remote?.found && readableVectorLayout(db)) return;
     conditions.push("cv.model GLOB 'remote-openai:*'");
   }
   const foreign = withLazyContentVectorMigration(db, () => db.prepare(`

@@ -4736,6 +4736,27 @@ describe("Vector Search collection filter", () => {
     }
   });
 
+  test("a local-model search without sqlite-vec fails even when its filter matches nothing", async () => {
+    const store = await createTestStore();
+    try {
+      const collection = await createTestCollection();
+      store.ensureVecTable(DIMS);
+      await insertVecDoc(store, collection, "localhash", [vector(1, 0)]);
+
+      // A connection that never loaded sqlite-vec still sees the vector table in the schema.
+      const bare = openDatabase(store.dbPath);
+      try {
+        const absent = { field: "category", operator: "eq", value: "absent" } as const;
+        await expect(searchVec(bare, "ignored", "test-model", 3, undefined, undefined, query, undefined, absent))
+          .rejects.toThrow("no such module: vec0");
+      } finally {
+        bare.close();
+      }
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
   test("searchVec returns a hash shared with an out-of-scope collection once, named for the scoped collection", async () => {
     const store = await createTestStore();
     const included = await createTestCollection({ name: "included", pwd: "/test/included" });
