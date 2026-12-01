@@ -22,7 +22,7 @@ const QWEN_EMBED = "hf:Qwen/Qwen3-Embedding-0.6B-GGUF/Qwen3-Embedding-0.6B-Q8_0.
 const QWEN_QUERY = "Instruct: Retrieve relevant documents for the given query\nQuery: which port";
 
 /** Minimal `qmd serve` stand-in: /health answers after `healthDelayMs`, embed calls are recorded. */
-async function fakeServe(healthDelayMs: number): Promise<{ url: string; embedded: string[]; server: Server }> {
+async function fakeServe(healthDelayMs: number, port = 0): Promise<{ url: string; embedded: string[]; server: Server }> {
   const embedded: string[] = [];
   const server = createServer((req, res) => {
     let body = "";
@@ -50,7 +50,7 @@ async function fakeServe(healthDelayMs: number): Promise<{ url: string; embedded
       }
     });
   });
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  await new Promise<void>((r) => server.listen(port, "127.0.0.1", r));
   return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, embedded, server };
 }
 
@@ -141,6 +141,27 @@ describe("QMD_REMOTE_URL on the query path", () => {
     seedOneVector(store.internal);
 
     await store.searchVector("which port");
+
+    expect(serve.embedded[0]).toBe(QWEN_QUERY);
+  });
+
+  test("vec queries get the server model's prefix when /health was unreachable at construction", async () => {
+    const probe = await fakeServe(0);
+    const port = (probe.server.address() as AddressInfo).port;
+    await closeServe(probe.server);
+    const dir = await mkdtemp(join(tmpdir(), "qmd-remote-late-"));
+    const store = createStore(join(dir, "index.sqlite"));
+    cleanups.push(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
+    seedOneVector(store);
+
+    const remote = new RemoteQMD({ serverUrl: probe.url });
+    await remote.ready();
+    expect(remote.embedModelName).toBeUndefined();
+
+    const serve = await fakeServe(0, port);
+    cleanups.push(() => closeServe(serve.server));
+    store.llm = remote;
+    await structuredSearch(store, [{ type: "vec", query: "which port" }], { skipRerank: true });
 
     expect(serve.embedded[0]).toBe(QWEN_QUERY);
   });

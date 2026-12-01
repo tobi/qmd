@@ -44,7 +44,7 @@ export class RemoteQMD implements LLM {
   private _embedModelName?: string;
   private _generateModelName?: string;
   private _rerankModelName?: string;
-  private healthPromise?: Promise<void>;
+  private warmupInFlight?: Promise<void>;
 
   constructor(config: RemoteQMDConfig) {
     // Normalise: strip trailing slash
@@ -53,7 +53,13 @@ export class RemoteQMD implements LLM {
     // Fire-and-forget warmup so model names are populated before they're needed.
     // Sync getters return undefined until this resolves; callers already handle
     // undefined by falling back to DEFAULT_EMBED_MODEL.
-    this.healthPromise = this.warmup().catch(() => undefined);
+    void this.refreshModelNames();
+  }
+
+  /** Shares one in-flight /health request among concurrent callers. */
+  private refreshModelNames(): Promise<void> {
+    this.warmupInFlight ??= this.warmup().finally(() => { this.warmupInFlight = undefined; });
+    return this.warmupInFlight;
   }
 
   private async warmup(): Promise<void> {
@@ -63,7 +69,7 @@ export class RemoteQMD implements LLM {
       this._generateModelName = health.models?.generate;
       this._rerankModelName = health.models?.rerank;
     } catch {
-      // Server unreachable at construction time — first real request will surface the error.
+      // Server unreachable: names stay unset, and the next ready() asks again.
     }
   }
 
@@ -80,11 +86,13 @@ export class RemoteQMD implements LLM {
   }
 
   /**
-   * Await the in-flight /health priming so model names are available
-   * synchronously. Idempotent — safe to call multiple times.
+   * Resolve model names from /health so the sync getters can be read. While
+   * the embed model name is unknown, each call awaits a /health request (the
+   * one in flight, or a new one), so a server that was down at construction
+   * is picked up once it answers. Never rejects.
    */
   async ready(): Promise<void> {
-    if (this.healthPromise) await this.healthPromise;
+    if (this._embedModelName === undefined) await this.refreshModelNames();
   }
 
   // ---- helpers ----------------------------------------------------------
