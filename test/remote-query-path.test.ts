@@ -14,11 +14,12 @@ import { join } from "node:path";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createStore as createSdkStore } from "../src/index.js";
-import { createStore, insertContent, insertDocument, structuredSearch } from "../src/store.js";
+import { createStore, hybridQuery, insertContent, insertDocument, structuredSearch, vectorSearchQuery, type Store } from "../src/store.js";
 import { LlamaCpp, setDefaultLLM, setDefaultLlamaCpp } from "../src/llm.js";
 import { RemoteQMD } from "../src/remote-qmd.js";
 
 const QWEN_EMBED = "hf:Qwen/Qwen3-Embedding-0.6B-GGUF/Qwen3-Embedding-0.6B-Q8_0.gguf";
+const QWEN_QUERY = "Instruct: Retrieve relevant documents for the given query\nQuery: which port";
 
 /** Minimal `qmd serve` stand-in: /health answers after `healthDelayMs`, embed calls are recorded. */
 async function fakeServe(healthDelayMs: number): Promise<{ url: string; embedded: string[]; server: Server }> {
@@ -37,6 +38,8 @@ async function fakeServe(healthDelayMs: number): Promise<{ url: string; embedded
         const { texts } = JSON.parse(body) as { texts: string[] };
         embedded.push(...texts);
         json(texts.map(() => ({ embedding: [1, 0, 0], model: QWEN_EMBED })));
+      } else if (req.url === "/expand") {
+        json([]);
       } else if (req.url === "/embed") {
         const { text } = JSON.parse(body) as { text: string };
         embedded.push(text);
@@ -57,6 +60,15 @@ function closeServe(server: Server): Promise<void> {
     server.close(() => r());
     server.closeAllConnections();
   });
+}
+
+/** One document with one stored vector in the server model's space. */
+function seedOneVector(store: Store): void {
+  const now = new Date().toISOString();
+  store.ensureVecTable(3);
+  insertContent(store.db, "h1", "body", now);
+  insertDocument(store.db, "docs", "a.md", "A", "h1", now, now);
+  store.insertEmbedding("h1", 0, 0, new Float32Array([1, 0, 0]), QWEN_EMBED, now, 1);
 }
 
 describe("QMD_REMOTE_URL on the query path", () => {
@@ -91,17 +103,45 @@ describe("QMD_REMOTE_URL on the query path", () => {
     const store = createStore(join(dir, "index.sqlite"));
     cleanups.push(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
 
-    const now = new Date().toISOString();
-    store.ensureVecTable(3);
-    insertContent(store.db, "h1", "body", now);
-    insertDocument(store.db, "docs", "a.md", "A", "h1", now, now);
-    store.insertEmbedding("h1", 0, 0, new Float32Array([1, 0, 0]), QWEN_EMBED, now, 1);
+    seedOneVector(store);
 
     // Constructed right before the query, so the /health warmup is still in flight.
     store.llm = new RemoteQMD({ serverUrl: serve.url });
     await structuredSearch(store, [{ type: "vec", query: "which port" }], { skipRerank: true });
 
     expect(serve.embedded.length).toBeGreaterThan(0);
-    expect(serve.embedded[0]).toBe("Instruct: Retrieve relevant documents for the given query\nQuery: which port");
+    expect(serve.embedded[0]).toBe(QWEN_QUERY);
+  });
+
+  test.each([
+    ["hybridQuery", (store: Store) => hybridQuery(store, "which port", { skipRerank: true })],
+    ["vectorSearchQuery", (store: Store) => vectorSearchQuery(store, "which port")],
+  ] as const)("%s gets the server model's prefix before /health has answered", async (_name, search) => {
+    const serve = await fakeServe(300);
+    cleanups.push(() => closeServe(serve.server));
+    const dir = await mkdtemp(join(tmpdir(), "qmd-remote-prefix-"));
+    const store = createStore(join(dir, "index.sqlite"));
+    cleanups.push(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
+    seedOneVector(store);
+
+    store.llm = new RemoteQMD({ serverUrl: serve.url });
+    await search(store);
+
+    expect(serve.embedded[0]).toBe(QWEN_QUERY);
+  });
+
+  test("SDK searchVector gets the server model's prefix before /health has answered", async () => {
+    const serve = await fakeServe(300);
+    cleanups.push(() => closeServe(serve.server));
+    process.env.QMD_REMOTE_URL = serve.url;
+    setDefaultLLM(null);
+    const dir = await mkdtemp(join(tmpdir(), "qmd-remote-sdk-vec-"));
+    const store = await createSdkStore({ dbPath: join(dir, "index.sqlite") });
+    cleanups.push(async () => { await store.close(); await rm(dir, { recursive: true, force: true }); });
+    seedOneVector(store.internal);
+
+    await store.searchVector("which port");
+
+    expect(serve.embedded[0]).toBe(QWEN_QUERY);
   });
 });
