@@ -59,6 +59,7 @@ import {
   insertContent,
   insertDocument,
   cleanupOrphanedVectors,
+  previewCleanup,
   clearAllEmbeddings,
   copyVectorsToNewCollections,
   VECTOR_COPY_BATCH_ROWS,
@@ -4065,6 +4066,55 @@ describe("cleanupOrphanedVectors atomicity", () => {
       expect(vecCounts(db)).toEqual({ vec: 3, meta: 3 });
       const kept = db.prepare(`SELECT COUNT(*) AS c FROM content WHERE hash = 'outer-survivor'`).get() as { c: number };
       expect(kept.c).toBe(1);
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+});
+
+describe("orphaned vector row probes", () => {
+  // Each vector row is checked against the active documents of its
+  // collection. A probe that seeks idx_documents_collection walks the whole
+  // collection once per row: hours on a 370k-document collection.
+  test("cleanup and the repack preview look documents up by hash, with or without statistics", async () => {
+    const store = await createTestStore();
+    try {
+      const db = store.db;
+      const collectionName = await createTestCollection();
+      const now = new Date().toISOString();
+      store.ensureVecTable(3);
+      for (let index = 0; index < 32; index++) {
+        await insertTestDocument(db, collectionName, { name: `doc${index}`, hash: `hash${index}` });
+        store.insertEmbedding(`hash${index}`, 0, 0, new Float32Array([index, 1, 2]), "test-model", now, 1);
+      }
+      db.prepare(`UPDATE documents SET active = 0 WHERE hash IN ('hash0', 'hash1')`).run();
+
+      const probes: string[] = [];
+      const recording: Database = {
+        prepare: (sql: string) => {
+          if (sql.includes("FROM documents d WHERE d.hash = vr.hash")) probes.push(sql);
+          return db.prepare(sql);
+        },
+        transaction: (fn) => db.transaction(fn),
+        exec: (sql: string) => db.exec(sql),
+        loadExtension: (path: string) => db.loadExtension(path),
+        close: () => db.close(),
+        get inTransaction() {
+          return db.inTransaction;
+        },
+      };
+      previewCleanup(recording);
+      expect(cleanupOrphanedVectors(recording)).toBe(2);
+      expect(probes).toHaveLength(2);
+
+      for (const statistics of [false, true]) {
+        if (statistics) db.exec("ANALYZE");
+        for (const sql of probes) {
+          const plan = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map(row => row.detail);
+          const label = `${statistics ? "with" : "without"} statistics: ${plan.join(" | ")}`;
+          expect(plan.some(step => step.includes("idx_documents_hash (hash=?)")), label).toBe(true);
+        }
+      }
     } finally {
       await cleanupTestDb(store);
     }
