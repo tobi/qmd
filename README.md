@@ -289,6 +289,10 @@ const store2 = await createStore({
 const store3 = await createStore({ dbPath: './index.sqlite' })
 ```
 
+Set `modelCacheDir` to keep downloaded local models alongside an application's index.
+For example, `createStore({ dbPath: './data/index.sqlite', modelCacheDir: './data/models' })`
+uses that directory for this store. Stores that omit the option use the default model cache.
+
 #### Search
 
 The unified `search()` method handles both simple queries and pre-expanded structured queries:
