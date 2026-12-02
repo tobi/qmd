@@ -934,7 +934,14 @@ let _sqliteVecAvailable: boolean | null = null;
 
 const CJK_CHAR_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const CJK_RUN_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu;
-const FTS_CJK_NORMALIZED_VERSION = "1";
+const FTS_CJK_NORMALIZED_VERSION = "2";
+const FTS_TOKENIZER = "porter unicode61 remove_diacritics 2";
+
+// unicode61 folds stacked Vietnamese tone marks in mode 2, but Đ has no
+// Unicode decomposition. Fold it on both sides of the index.
+function foldStrokeD(text: string): string {
+  return text.replaceAll("Đ", "D").replaceAll("đ", "d");
+}
 
 /**
  * FTS5's unicode61 tokenizer does not segment CJK text into searchable words.
@@ -942,7 +949,7 @@ const FTS_CJK_NORMALIZED_VERSION = "1";
  * translated into phrase queries while Latin text keeps the default tokenizer.
  */
 export function normalizeCjkForFTS(text: string): string {
-  return text.replace(CJK_RUN_PATTERN, run => ` ${Array.from(run).join(' ')} `);
+  return foldStrokeD(text).replace(CJK_RUN_PATTERN, run => ` ${Array.from(run).join(' ')} `);
 }
 
 function containsCjk(text: string): boolean {
@@ -975,17 +982,20 @@ function sanitizeFTS5Phrase(phrase: string): string {
 // stamped the version. Bump FTS_SYNC_TRIGGERS_VERSION when a trigger body
 // changes so existing databases reinstall it on the next open.
 function installFtsSyncTriggers(db: Database): void {
+  // These triggers also serve plain SQLite clients, so use built-in SQL
+  // functions for the same Đ/đ folding as the application indexing path.
+  const newFtsValues = `
+    new.id,
+    replace(replace(new.collection || '/' || new.path, 'Đ', 'D'), 'đ', 'd'),
+    replace(replace(new.title, 'Đ', 'D'), 'đ', 'd'),
+    (SELECT replace(replace(doc, 'Đ', 'D'), 'đ', 'd') FROM content WHERE hash = new.hash)`;
   db.exec(`DROP TRIGGER IF EXISTS documents_ai`);
   db.exec(`
     CREATE TRIGGER documents_ai AFTER INSERT ON documents
     WHEN new.active = 1
     BEGIN
       INSERT INTO documents_fts(rowid, filepath, title, body)
-      SELECT
-        new.id,
-        new.collection || '/' || new.path,
-        new.title,
-        (SELECT doc FROM content WHERE hash = new.hash)
+      SELECT ${newFtsValues}
       WHERE new.active = 1;
     END
   `);
@@ -1006,11 +1016,7 @@ function installFtsSyncTriggers(db: Database): void {
 
       -- Update FTS if still/newly active
       INSERT OR REPLACE INTO documents_fts(rowid, filepath, title, body)
-      SELECT
-        new.id,
-        new.collection || '/' || new.path,
-        new.title,
-        (SELECT doc FROM content WHERE hash = new.hash)
+      SELECT ${newFtsValues}
       WHERE new.active = 1;
     END
   `);
@@ -1089,7 +1095,7 @@ function documentsFtsExists(db: Database): boolean {
 const DOCUMENTS_FTS_DDL = `
   CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
     filepath, title, body,
-    tokenize='porter unicode61'
+    tokenize='${FTS_TOKENIZER}'
   )
 `;
 
@@ -1230,7 +1236,7 @@ function rebuildFTSForCjkNormalization(db: Database): void {
     db.exec(`
       CREATE VIRTUAL TABLE ${quotedRebuildTable} USING fts5(
         filepath, title, body,
-        tokenize='porter unicode61'
+        tokenize='${FTS_TOKENIZER}'
       )
     `);
 
@@ -1337,7 +1343,10 @@ function rebuildFTSForCjkNormalization(db: Database): void {
 
         // Bulk copy first: one statement and no per-row JS for the (normally
         // overwhelming) part of the corpus that did not change mid-rebuild.
-        db.exec(`DELETE FROM documents_fts`);
+        // FTS5 cannot change tokenizer in place. Keep the previous index
+        // searchable until this transaction publishes the replacement.
+        recreateDocumentsFts(db);
+        installFtsSyncTriggers(db);
         db.exec(
           `INSERT INTO documents_fts(rowid, filepath, title, body)
            SELECT rowid, filepath, title, body FROM ${quotedRebuildTable}`
@@ -5186,7 +5195,7 @@ function buildFTS5Query(query: string): string | null {
   const negative: string[] = [];
 
   let i = 0;
-  const s = query.trim();
+  const s = foldStrokeD(query.trim());
 
   while (i < s.length) {
     // Skip whitespace
