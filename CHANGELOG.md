@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- A collection can index notes under normally skipped directories by adding an exception such as `"!**/build/**"` to its `ignore` list (#1051).
+
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
