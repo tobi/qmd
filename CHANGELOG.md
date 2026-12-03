@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Scan the covering hash index when pruning orphaned content, avoiding reads of large document bodies during updates and cleanup (#1159).
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
 
 ## [2.9.0] - 2026-11-17
