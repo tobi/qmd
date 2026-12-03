@@ -2,7 +2,7 @@
  * qmd cleanup must drop content pinned only by inactive documents and compact
  * FTS5 so a wrong-directory update can actually shrink the index (#550).
  */
-import { describe, test, expect, afterEach } from "vitest";
+import { describe, test, expect, afterEach, vi } from "vitest";
 import { mkdtemp, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -55,6 +55,31 @@ async function seedDocs(s: Store, keepBody: string, dropBody: string) {
 }
 
 describe("qmd cleanup reclaim (#550)", () => {
+  test("orphan cleanup looks for candidates in the covering hash index", async () => {
+    const s = await openStore();
+    const now = new Date().toISOString();
+    const { keepHash, dropHash } = await seedDocs(s, "referenced body", "inactive body");
+    deactivateDocument(s.db, "docs", "drop.md");
+    insertContent(s.db, "orphan", "unreferenced body", now);
+
+    const prepare = vi.spyOn(s.db, "prepare");
+    let statements: string[];
+    try {
+      expect(cleanupOrphanedContent(s.db)).toBe(1);
+      statements = prepare.mock.calls.map(([sql]) => sql);
+    } finally {
+      prepare.mockRestore();
+    }
+
+    const plan = statements.flatMap(sql =>
+      s.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all<{ detail: string }>().map(row => row.detail)
+    );
+    expect(plan).toContainEqual(expect.stringMatching(/SCAN .* USING COVERING INDEX sqlite_autoindex_content_1\b/));
+    expect(s.db.prepare("SELECT hash FROM content ORDER BY hash").all()).toEqual(
+      [keepHash, dropHash].sort().map(hash => ({ hash }))
+    );
+  });
+
   test("deactivating a document removes it from FTS but leaves content until cleanup", async () => {
     const s = await openStore();
     const { dropHash } = await seedDocs(s, "keepuniquealpha body", "dropuniqueomega body");
