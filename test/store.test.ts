@@ -2129,6 +2129,67 @@ describe("FTS Search", () => {
 
     await cleanupTestDb(store);
   });
+
+  test("searchFTS relaxes natural-language queries while preserving exact-match priority, phrases, negations, and strong-signal bounds", async () => {
+    const store = await createTestStore();
+    const collectionName = await createTestCollection();
+    await addNoiseDocuments(store.db, collectionName, 40);
+
+    await insertTestDocument(store.db, collectionName, {
+      name: "exact-all",
+      title: "How to structure REST endpoints",
+      body: "Exact guide on how to structure REST endpoints cleanly.",
+      displayPath: "api/exact-all.md",
+    });
+    await insertTestDocument(store.db, collectionName, {
+      name: "content-only",
+      title: "REST Endpoint Design",
+      body: "Best practices for structuring REST endpoints and HTTP payloads.",
+      displayPath: "api/content-only.md",
+    });
+    await insertTestDocument(store.db, collectionName, {
+      name: "partial-only",
+      title: "Endpoint Inventory",
+      body: "Catalog of internal REST services and pagination tokens.",
+      displayPath: "api/partial-only.md",
+    });
+    await insertTestDocument(store.db, collectionName, {
+      name: "negated-doc",
+      title: "Deprecated REST Endpoints",
+      body: "Legacy SOAP and REST endpoints marked deprecated.",
+      displayPath: "api/negated-doc.md",
+    });
+
+    // Tier 1 exact match ranks strictly above Tier 2 stopword-stripped match,
+    // which ranks strictly above Tier 3 partial matches.
+    const tiered = store.searchFTS("how to structure REST endpoints", 10);
+    expect(tiered.map(r => r.displayPath).slice(0, 2)).toEqual([
+      `${collectionName}/api/exact-all.md`,
+      `${collectionName}/api/content-only.md`,
+    ]);
+    expect(tiered.map(r => r.displayPath)).toContain(`${collectionName}/api/partial-only.md`);
+    expect(tiered[0]!.score).toBeGreaterThan(tiered[1]!.score);
+    expect(tiered[1]!.score).toBeGreaterThan(tiered[2]!.score);
+
+    // Partial Tier 3 matches stay strictly below STRONG_SIGNAL_MIN_SCORE even in deep corpora.
+    const partialOnly = store.searchFTS("REST endpoints nonexistentextra", 10);
+    expect(partialOnly.length).toBeGreaterThan(0);
+    expect(partialOnly[0]!.score).toBeLessThan(STRONG_SIGNAL_MIN_SCORE);
+
+    // Negation is strictly enforced across all tiers.
+    const negated = store.searchFTS("REST endpoints nonexistentextra -deprecated", 10);
+    expect(negated.length).toBeGreaterThan(0);
+    expect(negated.some(r => r.displayPath.endsWith("negated-doc.md"))).toBe(false);
+
+    // Quoted phrases are strictly required across all tiers.
+    const requiredPhrase = store.searchFTS('"absent exact phrase" REST endpoints', 10);
+    expect(requiredPhrase).toHaveLength(0);
+
+    // Limit 0 returns empty cleanly.
+    expect(store.searchFTS("REST", 0)).toEqual([]);
+
+    await cleanupTestDb(store);
+  });
 });
 
 // =============================================================================

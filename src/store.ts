@@ -5155,7 +5155,42 @@ function splitFTS5CompoundTerm(term: string): string[] {
 }
 
 /**
- * Parse lex query syntax into FTS5 query.
+ * Common English function words stripped during relaxed FTS fallback.
+ * Kept conservative so domain/action words (get, set, not, no, new, use,
+ * run, error, etc.) are never dropped.
+ */
+const SEARCH_STOPWORDS = new Set([
+  "a", "an", "the", "and", "or", "but", "if", "then", "else",
+  "when", "where", "why", "how", "what", "which", "who", "whom", "whose",
+  "is", "am", "are", "was", "were", "be", "been", "being",
+  "have", "has", "had", "do", "does", "did",
+  "will", "would", "shall", "should", "can", "could", "may", "might", "must",
+  "to", "of", "in", "on", "at", "by", "for", "with", "about", "against",
+  "between", "into", "through", "during", "before", "after", "above", "below",
+  "from", "up", "down", "out", "off", "over", "under", "again", "further", "once",
+  "here", "there", "this", "that", "these", "those",
+  "it", "its", "they", "them", "their", "we", "our", "you", "your",
+  "i", "me", "my", "he", "him", "his", "she", "her",
+  "as", "so", "than", "too", "very", "just", "also", "only", "own", "same", "such",
+  "vs", "versus",
+]);
+
+type ParsedFTSTerm = {
+  fts: string;
+  isStopword: boolean;
+};
+
+type ParsedFTS5Query = {
+  /** Quoted phrases and CJK phrases: always required (AND'd), never relaxed. */
+  required: string[];
+  /** Unquoted plain or compound positive terms: AND'd strictly first, then relaxed if scarce. */
+  terms: ParsedFTSTerm[];
+  /** Negated terms and phrases: always excluded (NOT'd) across every tier. */
+  negative: string[];
+};
+
+/**
+ * Parse lex query syntax into FTS5 query components.
  *
  * Supports:
  * - Quoted phrases: "exact phrase" → "exact phrase" (exact match)
@@ -5181,8 +5216,9 @@ function splitFTS5CompoundTerm(term: string): string[] {
  *   "DEC-0054"              → "dec 0054"
  *   src/lib/i18n.ts         → "src lib i18n ts"
  */
-function buildFTS5Query(query: string): string | null {
-  const positive: string[] = [];
+function parseFTS5Query(query: string): ParsedFTS5Query | null {
+  const required: string[] = [];
+  const terms: ParsedFTSTerm[] = [];
   const negative: string[] = [];
 
   let i = 0;
@@ -5211,7 +5247,7 @@ function buildFTS5Query(query: string): string | null {
           if (negated) {
             negative.push(ftsPhrase);
           } else {
-            positive.push(ftsPhrase);
+            required.push(ftsPhrase);
           }
         }
       }
@@ -5228,7 +5264,7 @@ function buildFTS5Query(query: string): string | null {
           if (negated) {
             negative.push(ftsPhrase);
           } else {
-            positive.push(ftsPhrase);
+            required.push(ftsPhrase);
           }
         }
       } else {
@@ -5245,27 +5281,43 @@ function buildFTS5Query(query: string): string | null {
           if (negated) {
             negative.push(ftsTerm);
           } else {
-            positive.push(ftsTerm);
+            terms.push({
+              fts: ftsTerm,
+              isStopword: parts.length === 1 && SEARCH_STOPWORDS.has(parts[0]!),
+            });
           }
         }
       }
     }
   }
 
-  if (positive.length === 0 && negative.length === 0) return null;
+  // If only negative terms (or empty), we can't search (FTS5 NOT is binary)
+  if (required.length === 0 && terms.length === 0) return null;
 
-  // If only negative terms, we can't search (FTS5 NOT is binary)
-  if (positive.length === 0) return null;
+  return { required, terms, negative };
+}
 
-  // Join positive terms with AND
-  let result = positive.join(' AND ');
-
-  // Add NOT clause for negative terms
-  for (const neg of negative) {
-    result = `${result} NOT ${neg}`;
+function formatFTS5Clause(
+  required: readonly string[],
+  optional: readonly string[],
+  optionalJoin: "AND" | "OR",
+  negative: readonly string[],
+): string | null {
+  const parts: string[] = [...required];
+  if (optional.length > 0) {
+    if (optionalJoin === "AND" || optional.length === 1) {
+      parts.push(...optional);
+    } else {
+      parts.push(`(${optional.join(" OR ")})`);
+    }
   }
+  if (parts.length === 0) return null;
 
-  return result;
+  let expr = parts.join(" AND ");
+  for (const neg of negative) {
+    expr = `${expr} NOT ${neg}`;
+  }
+  return expr;
 }
 
 /**
@@ -5307,18 +5359,49 @@ function compareFilepaths(a: { filepath: string }, b: { filepath: string }): num
   return a.filepath < b.filepath ? -1 : a.filepath > b.filepath ? 1 : 0;
 }
 
+type RawFTSRow = {
+  filepath: string;
+  display_path: string;
+  title: string;
+  body: string;
+  hash: string;
+  bm25_score: number;
+  metadata_json: string | null;
+};
+
+/**
+ * Full-text BM25 search with tiered relaxation for multi-word natural-language
+ * queries:
+ *  1. Strict AND over all query terms (exact current behavior; fast path when
+ *     >= limit matches exist).
+ *  2. Stopword-stripped AND when Tier 1 returns < limit and stopwords were
+ *     present (preserves all quoted phrases, CJK phrases, and -negations).
+ *  3. Content-term OR fallback when exact/content-AND matches are scarce
+ *     (< min(limit, 5)) and >= 2 distinct content terms exist (still enforces
+ *     all quoted phrases and -negations, strictly ranked and score-capped below
+ *     higher tiers and below STRONG_SIGNAL_MIN_SCORE).
+ */
 export function searchFTS(db: Database, query: string, limit: number = 20, collectionName?: string | readonly string[], filter?: MetadataFilter): SearchResult[] {
+  if (limit <= 0) return [];
   const names = scopedCollectionNames(collectionName);
 
-  const ftsQuery = buildFTS5Query(query);
-  if (!ftsQuery) return [];
+  const parsed = parseFTS5Query(query);
+  if (!parsed) return [];
+
+  const strictQuery = formatFTS5Clause(
+    parsed.required,
+    parsed.terms.map(t => t.fts),
+    "AND",
+    parsed.negative,
+  );
+  if (!strictQuery) return [];
 
   // Use a CTE to force FTS5 to run first, then filter by collection.
   // Without the CTE, SQLite's query planner combines FTS5 MATCH with the
   // collection filter in a single WHERE clause, which can cause it to
   // abandon the FTS5 index and fall back to a full scan — turning an 8ms
   // query into a 17-second query on large collections.
-  const params: (string | number)[] = [ftsQuery];
+  const tailParams: (string | number)[] = [];
 
   // Unscoped, the MATCH is the whole answer: LIMIT inside the CTE lets FTS5
   // stop at the requested count. Scoped by collection or metadata, the filter
@@ -5332,61 +5415,150 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
   // a large collection can no longer crowd the others out of a window.
   const scoped = Boolean(names || filter);
 
-  let sql = `
+  // Defer joining the potentially large `content` table until after the scope
+  // filter and LIMIT ? have selected at most `limit` winning document rows.
+  let topDocsSql = `
     WITH fts_matches AS ${scoped ? "MATERIALIZED " : ""}(
       SELECT rowid, bm25(documents_fts, 1.5, 4.0, 1.0) as bm25_score
       FROM documents_fts
       WHERE documents_fts MATCH ?
       ${scoped ? "" : `ORDER BY bm25_score ASC LIMIT ${limit}`}
-    )
-    SELECT
-      'qmd://' || d.collection || '/' || d.path as filepath,
-      d.collection || '/' || d.path as display_path,
-      d.title,
-      ${cappedBodySql("content.doc")} as body,
-      d.hash,
-      fm.bm25_score,
-      dm.metadata_json
-    FROM fts_matches fm
-    JOIN documents d ON d.id = fm.rowid
-    JOIN content ON content.hash = d.hash
-    LEFT JOIN document_metadata dm ON dm.document_id = d.id
-    WHERE d.active = 1
+    ),
+    top_docs AS (
+      SELECT
+        d.id,
+        'qmd://' || d.collection || '/' || d.path as filepath,
+        d.collection || '/' || d.path as display_path,
+        d.title,
+        d.hash,
+        fm.bm25_score${filter ? ",\n        dm.metadata_json" : ""}
+      FROM fts_matches fm
+      JOIN documents d ON d.id = fm.rowid
+      ${filter ? "LEFT JOIN document_metadata dm ON dm.document_id = d.id" : ""}
+      WHERE d.active = 1
   `;
 
   if (names) {
-    sql += ` AND d.collection IN (SELECT value FROM json_each(?))`;
-    params.push(JSON.stringify(names));
+    topDocsSql += ` AND d.collection IN (SELECT value FROM json_each(?))`;
+    tailParams.push(JSON.stringify(names));
   }
 
   if (filter) {
     // Only documents with current, error-free extraction can match — an
     // unprocessed document must not accidentally satisfy `exists: false`.
     const compiledFilter = compileMetadataFilter(filter, "d");
-    sql += ` AND dm.extraction_version = ${METADATA_EXTRACTION_VERSION} AND dm.extraction_error IS NULL AND ${compiledFilter.sql}`;
-    params.push(...compiledFilter.params);
+    topDocsSql += ` AND dm.extraction_version = ${METADATA_EXTRACTION_VERSION} AND dm.extraction_error IS NULL AND ${compiledFilter.sql}`;
+    tailParams.push(...compiledFilter.params);
   }
 
   // bm25 lower is better; sort ascending. Ties go to the smaller filepath, so
   // the order the collections were named never decides which equal hit survives.
-  sql += ` ORDER BY fm.bm25_score ASC, filepath ASC LIMIT ?`;
-  params.push(limit);
+  topDocsSql += `
+      ORDER BY fm.bm25_score ASC, filepath ASC
+      LIMIT ?
+    )
+    SELECT
+      td.filepath,
+      td.display_path,
+      td.title,
+      ${cappedBodySql("content.doc")} as body,
+      td.hash,
+      td.bm25_score,
+      ${filter ? "td.metadata_json" : "dm.metadata_json"}
+    FROM top_docs td
+    JOIN content ON content.hash = td.hash
+    ${filter ? "" : "LEFT JOIN document_metadata dm ON dm.document_id = td.id"}
+    ORDER BY td.bm25_score ASC, td.filepath ASC
+  `;
+  tailParams.push(limit);
 
-  const rows = db.prepare(sql).all(...params) as { filepath: string; display_path: string; title: string; body: string; hash: string; bm25_score: number; metadata_json: string | null }[];
-  return rows.map(row => {
-    const collectionName = row.filepath.split('//')[1]?.split('/')[0] || "";
-    // Convert bm25 (negative, lower is better) into a stable [0..1) score where higher is better.
-    // FTS5 BM25 scores are negative (e.g., -10 is strong, -2 is weak).
-    // |x| / (1 + |x|) maps: strong(-10)→0.91, medium(-2)→0.67, weak(-0.5)→0.33, none(0)→0.
-    // Monotonic and query-independent — no per-query normalization needed.
-    const score = Math.abs(row.bm25_score) / (1 + Math.abs(row.bm25_score));
+  const stmt = db.prepare(topDocsSql);
+  // Convert bm25 (negative, lower is better) into a stable [0..1) score where higher is better.
+  // FTS5 BM25 scores are negative (e.g., -10 is strong, -2 is weak).
+  // |x| / (1 + |x|) maps: strong(-10)→0.91, medium(-2)→0.67, weak(-0.5)→0.33, none(0)→0.
+  // Monotonic and query-independent — no per-query normalization needed.
+  const normalizeBm25 = (bm25Score: number): number => {
+    const abs = Math.abs(bm25Score);
+    return abs / (1 + abs);
+  };
+
+  const tier1Rows = stmt.all(strictQuery, ...tailParams) as RawFTSRow[];
+  const scoredRows: { row: RawFTSRow; score: number }[] = tier1Rows.map(row => ({
+    row,
+    score: normalizeBm25(row.bm25_score),
+  }));
+
+  if (scoredRows.length < limit && parsed.terms.length > 0) {
+    const seen = new Set(scoredRows.map(item => item.row.filepath));
+    const uniqueContentTerms: string[] = [];
+    const seenTerms = new Set<string>();
+    for (const term of parsed.terms) {
+      if (!term.isStopword && !seenTerms.has(term.fts)) {
+        seenTerms.add(term.fts);
+        uniqueContentTerms.push(term.fts);
+      }
+    }
+
+    // Tier 2: stopword-stripped strict AND (preserves all content words, quotes, negations).
+    const droppedStopword = parsed.terms.some(t => t.isStopword);
+    if (droppedStopword && (parsed.required.length + uniqueContentTerms.length) > 0) {
+      const contentAndQuery = formatFTS5Clause(
+        parsed.required,
+        uniqueContentTerms,
+        "AND",
+        parsed.negative,
+      );
+      if (contentAndQuery && contentAndQuery !== strictQuery) {
+        const tier2Rows = stmt.all(contentAndQuery, ...tailParams) as RawFTSRow[];
+        const prevMin = scoredRows.length > 0 ? scoredRows[scoredRows.length - 1]!.score : null;
+        // Scale strictly below Tier 1 and below STRONG_SIGNAL_MIN_SCORE (0.85)
+        // while preserving relative BM25 ordering within Tier 2.
+        const tier2Ceiling = prevMin !== null ? Math.min(0.84, prevMin * 0.95) : 0.84;
+        for (const row of tier2Rows) {
+          if (scoredRows.length >= limit) break;
+          if (seen.has(row.filepath)) continue;
+          seen.add(row.filepath);
+          scoredRows.push({ row, score: normalizeBm25(row.bm25_score) * tier2Ceiling });
+        }
+      }
+    }
+
+    // Tier 3: relaxed BM25 OR over distinct content terms when exact/content-AND
+    // matches are scarce (< min(limit, 5)). Never triggers for single-term or
+    // quoted-phrase-only queries, and still enforces every required phrase and negation.
+    const tier3Threshold = Math.min(limit, 5);
+    if (scoredRows.length < tier3Threshold && uniqueContentTerms.length >= 2) {
+      const relaxedOrQuery = formatFTS5Clause(
+        parsed.required,
+        uniqueContentTerms,
+        "OR",
+        parsed.negative,
+      );
+      if (relaxedOrQuery && relaxedOrQuery !== strictQuery) {
+        const tier3Rows = stmt.all(relaxedOrQuery, ...tailParams) as RawFTSRow[];
+        const prevMin = scoredRows.length > 0 ? scoredRows[scoredRows.length - 1]!.score : null;
+        // Partial matches stay strictly below higher tiers and far below
+        // STRONG_SIGNAL_MIN_SCORE so they never short-circuit hybrid retrieval.
+        const tier3Ceiling = prevMin !== null ? Math.min(0.65, prevMin * 0.90) : 0.65;
+        for (const row of tier3Rows) {
+          if (scoredRows.length >= limit) break;
+          if (seen.has(row.filepath)) continue;
+          seen.add(row.filepath);
+          scoredRows.push({ row, score: normalizeBm25(row.bm25_score) * tier3Ceiling });
+        }
+      }
+    }
+  }
+
+  return scoredRows.map(({ row, score }) => {
+    const collection = row.filepath.split('//')[1]?.split('/')[0] || "";
     return {
       filepath: row.filepath,
       displayPath: row.display_path,
       title: row.title,
       hash: row.hash,
       docid: getDocid(row.hash),
-      collectionName,
+      collectionName: collection,
       modifiedAt: "",  // Not available in FTS query
       bodyLength: row.body.length,
       body: row.body,
