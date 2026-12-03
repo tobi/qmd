@@ -1,0 +1,414 @@
+import { describe, test, expect, afterEach } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  createStore,
+  deactivateDocument,
+  insertContent,
+  insertDocument,
+  insertEmbedding,
+  removeCollection,
+  renameCollection,
+  searchVec,
+  structuredSearch,
+} from "../src/store.js";
+import { openDatabase, loadSqliteVec } from "../src/db.js";
+import {
+  invalidateVecCache,
+  prepareCachedVecIndex,
+  readVecSnapshot,
+  releaseVecCache,
+  snapshotsEqual,
+  VEC_CACHE_MIN_VECTORS,
+} from "../src/vec-cache.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDb(): string {
+  const dir = mkdtempSync(join(tmpdir(), "qmd-vec-cache-"));
+  tempDirs.push(dir);
+  return join(dir, "test.sqlite");
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+function unitVec(a: number, b: number, c: number, d: number): Float32Array {
+  const norm = Math.hypot(a, b, c, d) || 1;
+  return new Float32Array([a / norm, b / norm, c / norm, d / norm]);
+}
+
+function seedBackgroundDocs(store: ReturnType<typeof createStore>, model: string, now: string, count: number): void {
+  const bgVec = unitVec(0, 0, 0, 1);
+  store.db.transaction(() => {
+    for (let i = 0; i < count; i++) {
+      const hash = `bg_${i}`;
+      insertContent(store.db, hash, `Background doc ${i}`, now);
+      insertDocument(store.db, "bg", `bg_${i}.md`, `bg ${i}`, hash, now, now);
+      insertEmbedding(store.db, hash, 0, 0, bgVec, model, now);
+    }
+  })();
+}
+
+describe("vec-cache exact parity and invalidation", () => {
+  test("matches sqlite-vec ordering and scores across unscoped and scoped queries", async () => {
+    const dbPath = makeTempDb();
+    const store = createStore(dbPath);
+    const now = new Date().toISOString();
+    const model = "local-test-embed";
+    store.ensureVecTable(4);
+    seedBackgroundDocs(store, model, now, VEC_CACHE_MIN_VECTORS);
+
+    const docs = [
+      { col: "alpha", path: "a1.md", hash: "h_a1", vec: unitVec(1, 0, 0, 0) },
+      { col: "alpha", path: "a2.md", hash: "h_a2", vec: unitVec(0.8, 0.6, 0, 0) },
+      { col: "beta", path: "b1.md", hash: "h_b1", vec: unitVec(0.9, 0.43, 0, 0) },
+      { col: "beta", path: "b2.md", hash: "h_b2", vec: unitVec(0, 1, 0, 0) },
+      { col: "gamma", path: "g1.md", hash: "h_g1", vec: unitVec(0, 0, 1, 0) },
+    ];
+
+    for (const d of docs) {
+      insertContent(store.db, d.hash, `Body of ${d.path}`, now);
+      insertDocument(store.db, d.col, d.path, d.path, d.hash, now, now);
+      insertEmbedding(store.db, d.hash, 0, 0, d.vec, model, now);
+    }
+
+    const query = Array.from(unitVec(0.95, 0.31, 0, 0));
+
+    const unscoped1 = await searchVec(store.db, "q", model, 5, undefined, undefined, query);
+    const unscoped2 = await searchVec(store.db, "q", model, 5, undefined, undefined, query);
+    expect(unscoped2.map(r => r.filepath)).toEqual(unscoped1.map(r => r.filepath));
+    expect(unscoped2[0]?.filepath).toBe("qmd://beta/b1.md");
+    expect(unscoped2[1]?.filepath).toBe("qmd://alpha/a1.md");
+    expect(unscoped2[2]?.filepath).toBe("qmd://alpha/a2.md");
+
+    const alphaOnly = await searchVec(store.db, "q", model, 5, "alpha", undefined, query);
+    expect(alphaOnly.map(r => r.filepath)).toEqual(["qmd://alpha/a1.md", "qmd://alpha/a2.md"]);
+
+    const alphaGamma = await searchVec(store.db, "q", model, 5, ["alpha", "gamma"], undefined, query);
+    expect(alphaGamma.map(r => r.filepath)).toEqual([
+      "qmd://alpha/a1.md",
+      "qmd://alpha/a2.md",
+      "qmd://gamma/g1.md",
+    ]);
+
+    store.close();
+  });
+
+  test("invalidates on same-connection insertEmbedding and cross-connection writes", async () => {
+    const dbPath = makeTempDb();
+    const store = createStore(dbPath);
+    const now = new Date().toISOString();
+    const model = "local-test-embed";
+    store.ensureVecTable(4);
+    seedBackgroundDocs(store, model, now, VEC_CACHE_MIN_VECTORS);
+
+    insertContent(store.db, "h1", "doc 1", now);
+    insertDocument(store.db, "col", "d1.md", "d1", "h1", now, now);
+    insertEmbedding(store.db, "h1", 0, 0, unitVec(0, 1, 0, 0), model, now);
+
+    const query = Array.from(unitVec(1, 0, 0, 0));
+    await searchVec(store.db, "q", model, 5, "col", undefined, query);
+    const before = await searchVec(store.db, "q", model, 5, "col", undefined, query);
+    expect(before.map(r => r.filepath)).toEqual(["qmd://col/d1.md"]);
+
+    // Same-connection mutation: add h2 matching query
+    insertContent(store.db, "h2", "doc 2", now);
+    insertDocument(store.db, "col", "d2.md", "d2", "h2", now, now);
+    insertEmbedding(store.db, "h2", 0, 0, unitVec(1, 0, 0, 0), model, now);
+
+    const afterSameConn = await searchVec(store.db, "q", model, 5, "col", undefined, query);
+    expect(afterSameConn[0]?.filepath).toBe("qmd://col/d2.md");
+    expect(afterSameConn[0]?.score).toBeCloseTo(1.0, 5);
+
+    // Cross-connection write (another SQLite handle mutating the DB)
+    const writerDb = openDatabase(dbPath);
+    loadSqliteVec(writerDb);
+    try {
+      insertContent(writerDb, "h3", "doc 3", now);
+      insertDocument(writerDb, "col", "d3.md", "d3", "h3", now, now);
+      insertEmbedding(writerDb, "h3", 0, 0, unitVec(0.99, 0.14, 0, 0), model, now);
+    } finally {
+      releaseVecCache(writerDb);
+      writerDb.close();
+    }
+
+    const afterCrossConn = await searchVec(store.db, "q", model, 5, "col", undefined, query);
+    expect(afterCrossConn.map(r => r.filepath)).toContain("qmd://col/d3.md");
+    expect(afterCrossConn[1]?.filepath).toBe("qmd://col/d3.md");
+
+    store.close();
+  });
+
+  test("scanBatch produces identical matches and distances to sequential scan", async () => {
+    const dbPath = makeTempDb();
+    const store = createStore(dbPath);
+    const now = new Date().toISOString();
+    const model = "local-test-embed";
+    store.ensureVecTable(4);
+    seedBackgroundDocs(store, model, now, VEC_CACHE_MIN_VECTORS);
+
+    insertContent(store.db, "ba", "a", now);
+    insertDocument(store.db, "alpha", "a.md", "a", "ba", now, now);
+    insertEmbedding(store.db, "ba", 0, 0, unitVec(1, 0, 0, 0), model, now);
+
+    insertContent(store.db, "bb", "b", now);
+    insertDocument(store.db, "alpha", "b.md", "b", "bb", now, now);
+    insertEmbedding(store.db, "bb", 0, 0, unitVec(0, 1, 0, 0), model, now);
+
+    insertContent(store.db, "bg", "g", now);
+    insertDocument(store.db, "beta", "g.md", "g", "bg", now, now);
+    insertEmbedding(store.db, "bg", 0, 0, unitVec(0, 0, 1, 0), model, now);
+
+    const cached = prepareCachedVecIndex(store.db, 4, { forceWarm: true });
+    expect(cached).not.toBeNull();
+
+    const queries = [
+      Array.from(unitVec(1, 0.1, 0, 0)),
+      Array.from(unitVec(0.1, 1, 0, 0)),
+      Array.from(unitVec(0, 0.1, 1, 0)),
+    ];
+    const batch = await cached!.scanBatch(queries, 10);
+    for (let i = 0; i < queries.length; i++) {
+      const single = await cached!.scan(queries[i]!, 10);
+      expect(batch[i]).toEqual(single);
+    }
+
+    store.close();
+  });
+
+  test("worker-thread regime (>=4096 vectors): exact parity, concurrent invalidation without hang, rebuild isolation, NaN safety, and snapshot isolation", async () => {
+    const dbPath = makeTempDb();
+    const store = createStore(dbPath);
+    const now = new Date().toISOString();
+    const model = "local-test-embed";
+    store.ensureVecTable(4);
+
+    // Seed 4,200 background vectors across two collections to exercise real worker threads.
+    store.db.transaction(() => {
+      for (let i = 0; i < 4200; i++) {
+        const hash = `wbg-${i}`;
+        const col = i < 2100 ? "bg1" : "bg2";
+        insertContent(store.db, hash, `worker background ${i}`, now);
+        insertDocument(store.db, col, `d${i}.md`, `d${i}`, hash, now, now);
+        insertEmbedding(store.db, hash, 0, 0, unitVec(0, 0, 0.2, 0.98), model, now);
+      }
+      // Early NaN-corrupted vector must not poison top-k min-heap or drop valid exact matches.
+      insertContent(store.db, "nan-doc", "corrupt", now);
+      insertDocument(store.db, "bg1", "nan.md", "nan", "nan-doc", now, now);
+      insertEmbedding(store.db, "nan-doc", 0, 0, new Float32Array([Number.NaN, 0, 0, 0]), model, now);
+
+      insertContent(store.db, "hit-1", "exact hit 1", now);
+      insertDocument(store.db, "bg1", "hit1.md", "hit1", "hit-1", now, now);
+      insertEmbedding(store.db, "hit-1", 0, 0, unitVec(1, 0, 0, 0), model, now);
+
+      insertContent(store.db, "hit-2", "exact hit 2", now);
+      insertDocument(store.db, "bg2", "hit2.md", "hit2", "hit-2", now, now);
+      insertEmbedding(store.db, "hit-2", 0, 0, unitVec(0.95, 0.31, 0, 0), model, now);
+    })();
+
+    const query = Array.from(unitVec(1, 0, 0, 0));
+
+    // Verify prepareCachedVecIndex builds inside an atomic SQLite read transaction.
+    let sawTxDuringChunkRead = false;
+    const origPrepare = store.db.prepare.bind(store.db);
+    store.db.prepare = ((sql: string) => {
+      if (sql.includes("vector_chunks00")) {
+        sawTxDuringChunkRead = store.db.inTransaction;
+      }
+      return origPrepare(sql);
+    }) as typeof store.db.prepare;
+
+    const cached1 = prepareCachedVecIndex(store.db, 4, { forceWarm: true });
+    store.db.prepare = origPrepare;
+    expect(cached1).not.toBeNull();
+    expect(sawTxDuringChunkRead).toBe(true);
+
+    // Parallel worker scan & scanBatch must return exact top matches and ignore NaN row.
+    const workerMatches = await cached1!.scan(query, 5);
+    expect(workerMatches.length).toBe(5);
+    expect(workerMatches.every(m => Number.isFinite(m.distance))).toBe(true);
+    expect(workerMatches[0]!.distance).toBeCloseTo(0, 5);
+
+    const batchMatches = await cached1!.scanBatch([query, Array.from(unitVec(0.95, 0.31, 0, 0))], 5);
+    expect(batchMatches[0]).toEqual(workerMatches);
+
+    // Guard invalid k <= 0 cleanly without crashing workers; subsequent scans succeed.
+    expect(await cached1!.scan(query, 0)).toEqual([]);
+    expect(await cached1!.scan(query, -5)).toEqual([]);
+    expect((await cached1!.scan(query, 3))[0]!.distance).toBeCloseTo(0, 5);
+
+    // Concurrent invalidation during an in-flight worker scan must settle promptly (no hang).
+    const inflight = cached1!.scan(query, 5);
+    invalidateVecCache(store.db);
+    const settled = await Promise.race([
+      inflight,
+      new Promise<"HUNG">(resolve => setTimeout(() => resolve("HUNG"), 3000)),
+    ]);
+    expect(settled).not.toBe("HUNG");
+    expect(Array.isArray(settled) && settled[0]!.distance).toBeCloseTo(0, 5);
+
+    // Rebuild isolation: cached1 bound to old snapshot never reads vectors from cached2.
+    const cachedOld = prepareCachedVecIndex(store.db, 4, { forceWarm: true })!;
+    insertContent(store.db, "hit-new", "new closer hit", now);
+    insertDocument(store.db, "bg1", "hit-new.md", "hit-new", "hit-new", now, now);
+    insertEmbedding(store.db, "hit-new", 0, 0, unitVec(0, 1, 0, 0), model, now);
+    const cachedNew = prepareCachedVecIndex(store.db, 4, { forceWarm: true })!;
+    const qY = Array.from(unitVec(0, 1, 0, 0));
+    const newHit = await cachedNew.scan(qY, 1);
+    const oldHit = await cachedOld.scan(qY, 1);
+    expect(newHit[0]!.distance).toBeCloseTo(0, 5);
+    expect(oldHit[0]!.distance).toBeGreaterThan(0.5);
+
+    // Snapshot isolation: same-connection deactivateDocument interleaved while multi-collection
+    // worker scan awaits must not leak deactivated documents in searchVec results.
+    const searchPromise = searchVec(store.db, "q", model, 5, ["bg1", "bg2"], undefined, query);
+    deactivateDocument(store.db, "bg1", "hit1.md");
+    const isolatedResults = await searchPromise;
+    expect(isolatedResults.some(r => r.filepath === "qmd://bg1/hit1.md")).toBe(false);
+
+    // Direct snapshot API: pure-read prepareCachedVecIndex on a fresh handle
+    // must keep snapshot generation at 0, and releaseVecCache must never reset
+    // generation back to 0 (preventing ABA snapshot collisions after an in-place overwrite).
+    const freshSnapPath = makeTempDb();
+    const freshSnapStore = createStore(freshSnapPath);
+    freshSnapStore.ensureVecTable(4);
+    seedBackgroundDocs(freshSnapStore, model, now, VEC_CACHE_MIN_VECTORS);
+    const freshSnapReader = openDatabase(freshSnapPath);
+    loadSqliteVec(freshSnapReader);
+    try {
+      const snapBeforeRead = readVecSnapshot(freshSnapReader);
+      expect(snapBeforeRead.generation).toBe(0);
+      expect(prepareCachedVecIndex(freshSnapReader, 4, { forceWarm: true })).not.toBeNull();
+      const snapAfterRead = readVecSnapshot(freshSnapReader);
+      expect(snapshotsEqual(snapBeforeRead, snapAfterRead)).toBe(true);
+      insertEmbedding(freshSnapReader, "bg_0", 0, 777, unitVec(1, 0, 0, 0), model, now);
+      releaseVecCache(freshSnapReader);
+      const snapAfterRelease = readVecSnapshot(freshSnapReader);
+      expect(snapAfterRelease.dataVersion).toBe(snapBeforeRead.dataVersion);
+      expect(snapAfterRelease.rowCount).toBe(snapBeforeRead.rowCount);
+      expect(snapAfterRelease.maxRowid).toBe(snapBeforeRead.maxRowid);
+      expect(snapAfterRelease.sumRowid).toBe(snapBeforeRead.sumRowid);
+      expect(snapshotsEqual(snapBeforeRead, snapAfterRelease)).toBe(false);
+    } finally {
+      freshSnapReader.close();
+      freshSnapStore.close();
+    }
+
+    // Direct invalidateVecCache before any prepareCachedVecIndex call must also advance generation.
+    const untouchedSnapStore = createStore(makeTempDb());
+    untouchedSnapStore.ensureVecTable(4);
+    const snapBeforeInv = readVecSnapshot(untouchedSnapStore.db);
+    invalidateVecCache(untouchedSnapStore.db);
+    const snapAfterInv = readVecSnapshot(untouchedSnapStore.db);
+    expect(snapshotsEqual(snapBeforeInv, snapAfterInv)).toBe(false);
+    untouchedSnapStore.close();
+
+    // Raw pre-v2 legacy DB lacking vector_rows must return null cleanly without throwing.
+    const rawLegacyDb = openDatabase(makeTempDb());
+    loadSqliteVec(rawLegacyDb);
+    rawLegacyDb.exec("CREATE VIRTUAL TABLE vectors_vec USING vec0(hash_seq TEXT PRIMARY KEY, embedding float[4] distance_metric=cosine)");
+    expect(prepareCachedVecIndex(rawLegacyDb, 4, { forceWarm: true })).toBeNull();
+    rawLegacyDb.close();
+
+    // In-place overwrite isolation: same-connection insertEmbedding updating an existing
+    // rowid's vector & pos while an unscoped worker-thread scan (>=4096 vectors) awaits
+    // must never produce a torn read combining pre-overwrite score with post-overwrite chunkPos.
+    const inplaceQuery = Array.from(unitVec(0.95, 0.31, 0, 0));
+    const inplaceSearch = searchVec(store.db, "q", model, 5, undefined, undefined, inplaceQuery);
+    insertEmbedding(store.db, "hit-2", 0, 777, unitVec(0, 0, 1, 0), model, now);
+    const inplaceResults = await inplaceSearch;
+    const hit2 = inplaceResults.find(r => r.filepath === "qmd://bg2/hit2.md");
+    expect(hit2 && hit2.score > 0.9 && hit2.chunkPos === 777).toBeFalsy();
+    expect(hit2?.score ?? 0).toBeLessThan(0.5);
+
+    // Collection-scope isolation: same-connection renameCollection interleaved while
+    // multi-collection worker scan awaits must not return documents outside requested scope.
+    const renameSearch = searchVec(store.db, "q", model, 5, ["bg1", "bg2"], undefined, query);
+    renameCollection(store.db, "bg2", "bg2_renamed");
+    const scopedAfterRename = await renameSearch;
+    expect(scopedAfterRename.every(r => r.collectionName === "bg1" || r.collectionName === "bg2")).toBe(true);
+
+    // Dropping vectors below VEC_CACHE_MIN_VECTORS via removeCollection releases cache cleanly.
+    removeCollection(store.db, "bg1");
+    removeCollection(store.db, "bg2_renamed");
+    expect(prepareCachedVecIndex(store.db, 4, { forceWarm: true })).toBeNull();
+
+    store.close();
+  });
+
+  test("structuredSearch exercises searchVecBatchCached end-to-end with multi-chunk widening and honors overridden store.searchVec", async () => {
+    const dbPath = makeTempDb();
+    const store = createStore(dbPath);
+    const now = new Date().toISOString();
+    const model = "local-test-embed";
+    store.ensureVecTable(4);
+
+    // Seed >= VEC_CACHE_MIN_VECTORS rows plus one long doc with 65 chunks identical
+    // to queryA so structuredSearch's initial initK (20 * 3 = 60) fills with a single
+    // doc and must widen to find second-a (which is orthogonal to queryB).
+    seedBackgroundDocs(store, model, now, VEC_CACHE_MIN_VECTORS);
+    store.db.transaction(() => {
+      insertContent(store.db, "chunky-doc", "many chunks matching query A", now);
+      insertDocument(store.db, "alpha", "chunky.md", "Chunky", "chunky-doc", now, now);
+      for (let seq = 0; seq < 65; seq++) {
+        insertEmbedding(store.db, "chunky-doc", seq, seq * 100, unitVec(1, 0, 0, 0), model, now, 65);
+      }
+      insertContent(store.db, "second-a", "second match for query A", now);
+      insertDocument(store.db, "alpha", "second-a.md", "Second A", "second-a", now, now);
+      insertEmbedding(store.db, "second-a", 0, 0, unitVec(0.92, 0, 0.39, 0), model, now);
+
+      insertContent(store.db, "hit-b", "match for query B", now);
+      insertDocument(store.db, "beta", "hit-b.md", "Hit B", "hit-b", now, now);
+      insertEmbedding(store.db, "hit-b", 0, 0, unitVec(0, 1, 0, 0), model, now);
+    })();
+
+    const qA = Array.from(unitVec(1, 0, 0, 0));
+    const qB = Array.from(unitVec(0, 1, 0, 0));
+    Object.assign(store, {
+      llm: {
+        embedModelName: model,
+        embedBatch: async () => [
+          { embedding: qA, model },
+          { embedding: qB, model },
+        ],
+      },
+    });
+
+    const batchRes = await structuredSearch(
+      store,
+      [
+        { type: "vec", query: "query A" },
+        { type: "vec", query: "query B" },
+      ],
+      { limit: 5, skipRerank: true },
+    );
+    const files = batchRes.map(r => r.file);
+    expect(files).toContain("qmd://alpha/chunky.md");
+    expect(files).toContain("qmd://alpha/second-a.md");
+    expect(files).toContain("qmd://beta/hit-b.md");
+
+    // Overriding store.searchVec must bypass searchVecBatchCached and invoke the override.
+    let overrideCalls = 0;
+    store.searchVec = async () => {
+      overrideCalls++;
+      return [];
+    };
+    const overriddenRes = await structuredSearch(
+      store,
+      [
+        { type: "vec", query: "query A" },
+        { type: "vec", query: "query B" },
+      ],
+      { limit: 5, skipRerank: true },
+    );
+    expect(overrideCalls).toBe(2);
+    expect(overriddenRes).toEqual([]);
+
+    store.close();
+  });
+});
