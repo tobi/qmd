@@ -247,11 +247,19 @@ function getInstructions(store: QMDStore): Promise<string> {
   return promise;
 }
 
+/** Resolve the standalone server default once at startup, before opening the store. */
+function mcpDefaultRerank(value: string | undefined): boolean {
+  const setting = value?.trim().toLowerCase();
+  if (setting === undefined || setting === "" || setting === "true") return true;
+  if (setting === "false") return false;
+  throw new Error('QMD_DEFAULT_RERANK must be "true" or "false"');
+}
+
 /**
  * Create an MCP server with all QMD tools, resources, and prompts registered.
  * Shared by both stdio and HTTP transports.
  */
-async function createMcpServer(store: QMDStore, inflight?: InflightGate): Promise<McpServer> {
+async function createMcpServer(store: QMDStore, inflight?: InflightGate, defaultRerank = true): Promise<McpServer> {
   // Wraps request handlers so a stdio EOF shutdown can wait for in-flight
   // work to settle before disposing the store/llm underneath it.
   const track = inflight?.track ?? (<T,>(fn: T): T => fn);
@@ -426,8 +434,8 @@ Intent-aware lex (C++ performance, not sports):
         intent: z.string().optional().describe(
           "Background context to disambiguate the query. Example: query='performance', intent='web page load times and Core Web Vitals'. Does not search on its own."
         ),
-        rerank: z.boolean().optional().default(true).describe(
-          "Rerank results using LLM (default: true). Set to false for faster results on CPU-only machines."
+        rerank: z.boolean().optional().default(defaultRerank).describe(
+          "Rerank results using LLM (default: " + defaultRerank + "). Set per request to override the server default."
         ),
       }),
     },
@@ -1701,6 +1709,7 @@ export type StdioServerHandle = {
  * main block), which is the sole owner of `process.exit`.
  */
 export async function startMcpServer(options: McpStdioServerOptions = {}): Promise<StdioServerHandle> {
+  const defaultRerank = mcpDefaultRerank(process.env.QMD_DEFAULT_RERANK);
   // Opt into production mode when the MCP server is actually started, not
   // when this module is merely imported for its exports. Importing the module
   // at the top level flipped the global production flag and broke test
@@ -1712,7 +1721,7 @@ export async function startMcpServer(options: McpStdioServerOptions = {}): Promi
   // serveStdio dual-speaks 2026-07-28 and 2025-era clients on one connection
   // (opening exchange pins the era). A hand-wired StdioServerTransport would
   // stay 2025-only even on SDK 2.x.
-  const handle = serveStdio(() => createMcpServer(store, inflight));
+  const handle = serveStdio(() => createMcpServer(store, inflight, defaultRerank));
 
   // Follow the parent's lifecycle: when stdin reaches EOF the client is gone
   // and the server must shut down instead of orphaning to PID 1 (#751). No
@@ -1833,6 +1842,7 @@ export async function startMcpHttpServer(
   port: number,
   options: McpHttpServerOptions = {},
 ): Promise<HttpServerHandle> {
+  const defaultRerank = mcpDefaultRerank(process.env.QMD_DEFAULT_RERANK);
   // See startMcpServer() for the rationale — flip production mode here so the
   // HTTP transport resolves the real database path, without leaking state into
   // callers that only import this module for its exports (e.g. tests).
@@ -1850,7 +1860,7 @@ export async function startMcpHttpServer(
   // responses (matches the previous enableJsonResponse: true). Dual-speaks
   // 2025-era traffic statelessly by default (`legacy: "stateless"`).
   const mcpHandler = createMcpHandler(
-    () => createMcpServer(store),
+    () => createMcpServer(store, undefined, defaultRerank),
     { responseMode: "json" },
   );
 
@@ -2155,7 +2165,7 @@ export async function startMcpHttpServer(
           minScore: typeof params.minScore === "number" ? params.minScore : 0,
           candidateLimit: typeof params.candidateLimit === "number" ? params.candidateLimit : undefined,
           intent: typeof params.intent === "string" ? params.intent : undefined,
-          rerank: typeof params.rerank === "boolean" ? params.rerank : undefined,
+          rerank: typeof params.rerank === "boolean" ? params.rerank : defaultRerank,
         });
 
         // Use first lex or vec query for snippet extraction

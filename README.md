@@ -1557,6 +1557,7 @@ llm_cache              -- Cached LLM responses (query expansion, rerank scores)
 | `QMD_CONFIG_DIR` | unset | Override the config directory outright (takes precedence over `XDG_CONFIG_HOME`) |
 | `QMD_LLAMA_GPU` | `auto` | Force llama.cpp GPU backend (`metal`, `vulkan`, `cuda`) or disable GPU with `false` |
 | `QMD_FORCE_CPU` | unset | Set to `1`/`true` to force CPU mode before any CUDA/Vulkan/Metal probing. Equivalent CLI flag: `--no-gpu`. |
+| `QMD_DEFAULT_RERANK` | `true` | Set to `false` before starting `qmd mcp` to disable reranking by default for MCP queries and HTTP `POST /query` or `POST /search`. An explicit request `rerank` value takes precedence. Accepted values are `true` and `false`; an empty value uses the default and any other value prevents server startup. The setting is captured at startup. |
 | `QMD_EMBED_PARALLELISM` | automatic | Override embedding/reranking context parallelism (1-8). Windows CUDA defaults to `1` because parallel CUDA contexts can crash with `ggml-cuda.cu:98`; use Vulkan or raise this only if your driver is stable. |
 
 ## How It Works
