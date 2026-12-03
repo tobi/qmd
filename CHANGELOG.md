@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Allow standalone MCP and HTTP servers to default queries to no reranking with `QMD_DEFAULT_RERANK=false`, while preserving per-request overrides.
+
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
