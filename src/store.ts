@@ -3129,8 +3129,14 @@ export function createStore(dbPath?: string): Store {
     searchVec: (query: string, model: string, limit?: number, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], filter?: MetadataFilter) => searchVec(db, query, model, limit, collectionName, session, precomputedEmbedding, getLlm(store), filter),
 
     // Query expansion & reranking
-    expandQuery: (query: string, model?: string) => expandQuery(query, model ?? store.llm?.generateModelName ?? DEFAULT_QUERY_MODEL, db, store.llm),
-    invalidateExpansionCache: (query: string) => deleteExpansionCacheEntry(db, query, store.llm?.generateModelName ?? DEFAULT_QUERY_MODEL),
+    // Cache keys must use the resolved generation model (store.llm or the
+    // global singleton from models.generate / QMD_GENERATE_MODEL), as rerank
+    // does since #764; the DEFAULT_QUERY_MODEL fallback reused stale entries (#970).
+    expandQuery: (query: string, model?: string) => {
+      const llm = getLlm(store);
+      return expandQuery(query, model ?? llm.generateModelName ?? DEFAULT_QUERY_MODEL, db, llm);
+    },
+    invalidateExpansionCache: (query: string) => deleteExpansionCacheEntry(db, query, getLlm(store).generateModelName ?? DEFAULT_QUERY_MODEL),
     rerank: (query: string, documents: { file: string; text: string }[], model?: string, intent?: string, signal?: AbortSignal) => {
       // Cache keys must use the resolved rerank model (store.llm or the global
       // singleton from models.rerank). Falling back to DEFAULT_RERANK_MODEL when

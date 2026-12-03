@@ -5,6 +5,7 @@
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
+- Key the query-expansion cache by the generation model that actually runs, so changing `models.generate` or `QMD_GENERATE_MODEL` no longer replays another model's cached expansions (#970).
 
 ## [2.9.0] - 2026-11-17
 
