@@ -362,7 +362,7 @@ Good lex examples:
 
 ## Strategy
 
-Combine types for best results. First sub-query gets 2× weight — put your strongest signal first.
+Combine types for best results. Primary lex and primary vec sub-queries each get 2× weight, while additional expansions get 1×.
 
 | Goal | Approach |
 |------|----------|
@@ -403,13 +403,13 @@ Intent-aware lex (C++ performance, not sports):
           "RRF and reranked. Recommended default for most searches. Mutually exclusive with 'searches'."
         ),
         searches: z.array(subSearchSchema).max(10).optional().describe(
-          "Typed sub-queries to execute (lex/vec/hyde). First gets 2x weight. Use for precise " +
+          "Typed sub-queries to execute (lex/vec/hyde). Primary lex and primary vec each get 2x weight. Use for precise " +
           "control over retrieval strategy. Mutually exclusive with 'query'."
         ),
         limit: z.number().optional().default(10).describe("Max results (default: 10)"),
         minScore: z.number().optional().default(0).describe("Min relevance 0-1 (default: 0)"),
         candidateLimit: z.number().optional().describe(
-          "Maximum candidates to rerank (default: 40, lower = faster but may miss results)"
+          "Maximum candidates to rerank (default: adaptive min(40, max(limit*2, 20)) when reranking; max(40, limit) when rerank=false)"
         ),
         collections: z.array(z.string()).optional().describe("Filter to collections (OR match)"),
         filter: z.record(z.string(), z.unknown()).optional().describe(
