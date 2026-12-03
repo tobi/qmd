@@ -79,6 +79,7 @@ import {
   type RankedListMeta,
 } from "../src/store.js";
 import type { CollectionConfig } from "../src/collections.js";
+import { getMetadataByFilepath } from "../src/metadata-store.js";
 import { LEGACY_VEC_TABLE, VEC_COLLECTION_IDS_TABLE, VEC_ROWS_TABLE, VEC_TABLE, deletePartitionRows, resolveCollectionId, vecInteger } from "../src/vec-layout.js";
 
 // =============================================================================
@@ -2971,6 +2972,113 @@ describe("Reciprocal Rank Fusion", () => {
     expect(semanticWeights).toEqual([2.0, 1.0, 2.0]);
     expect(fixedOrder.findIndex(r => r.file === "original-vector.md"))
       .toBeLessThan(fixedOrder.findIndex(r => r.file === "lex-expansion-only.md"));
+  });
+
+  test("searchVec with precomputedEmbedding rejects when session.signal is already aborted", async () => {
+    const store = await createTestStore();
+    try {
+      store.ensureVecTable(4);
+      const now = new Date().toISOString();
+      insertContent(store.db, "h-abort", "content", now);
+      insertDocument(store.db, "docs", "a.md", "A", "h-abort", now, now);
+      store.insertEmbedding("h-abort", 0, 0, new Float32Array([1, 0, 0, 0]), "local-embed", now);
+
+      const controller = new AbortController();
+      controller.abort(new DOMException("aborted", "AbortError"));
+      const abortedSession = {
+        embed: async () => null,
+        embedBatch: async () => [],
+        expandQuery: async () => [],
+        rerank: async () => ({ results: [], model: "" }),
+        isValid: false,
+        signal: controller.signal,
+      };
+      await expect(
+        searchVec(store.db, "q", "local-embed", 5, undefined, abortedSession, [1, 0, 0, 0]),
+      ).rejects.toThrow("aborted");
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("getMetadataByFilepath handles >1000 distinct collections without SQLite expression-depth error", async () => {
+    const store = await createTestStore();
+    try {
+      const filepaths: string[] = [];
+      for (let i = 0; i < 1050; i++) {
+        filepaths.push(`qmd://col_${i}/doc.md`);
+      }
+      const meta = getMetadataByFilepath(store.db, filepaths);
+      expect(meta.size).toBe(0);
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("vectorSearchQuery reuses null context from searchVec without re-querying getContextForFile", async () => {
+    const store = await createTestStore();
+    try {
+      store.db.exec(`CREATE TABLE ${VEC_TABLE} (collection_id INTEGER, embedding BLOB)`);
+      store.expandQuery = vi.fn(async () => []);
+      const getContextSpy = vi.fn(() => null);
+      store.getContextForFile = getContextSpy;
+      store.searchVec = vi.fn(async (): Promise<SearchResult[]> => [{
+        filepath: "qmd://docs/a.md",
+        displayPath: "docs/a.md",
+        title: "A",
+        hash: "h1",
+        docid: "h1",
+        collectionName: "docs",
+        modifiedAt: "",
+        bodyLength: 4,
+        body: "body",
+        context: null,
+        metadata: {},
+        score: 0.9,
+        source: "vec",
+      }]);
+
+      const results = await vectorSearchQuery(store, "query", { limit: 5 });
+      expect(results).toHaveLength(1);
+      expect(results[0]!.context).toBeNull();
+      expect(getContextSpy).not.toHaveBeenCalled();
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("vectorSearchQuery does not invoke default llm.embedBatch when store.searchVec is overridden", async () => {
+    const store = await createTestStore();
+    try {
+      store.db.exec(`CREATE TABLE ${VEC_TABLE} (collection_id INTEGER, embedding BLOB)`);
+      store.expandQuery = vi.fn(async () => [
+        { type: "vec" as const, query: "expanded semantic query" },
+      ]);
+      const searchVecSpy = vi.fn(async (q: string): Promise<SearchResult[]> => [{
+        filepath: "qmd://docs/a.md",
+        displayPath: "docs/a.md",
+        title: "A",
+        hash: "h1",
+        docid: "h1",
+        collectionName: "docs",
+        modifiedAt: "",
+        bodyLength: 4,
+        body: q,
+        context: null,
+        metadata: {},
+        score: 0.9,
+        source: "vec",
+      }]);
+      store.searchVec = searchVecSpy;
+
+      // Under CI=true (no local GGUF models), default llm.embedBatch would throw
+      // if called; overridden store.searchVec must keep baseline behavior.
+      const results = await vectorSearchQuery(store, "primary query", { limit: 5 });
+      expect(results).toHaveLength(1);
+      expect(searchVecSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      await cleanupTestDb(store);
+    }
   });
 
   test("RRF adds top-rank bonus", () => {
