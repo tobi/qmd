@@ -21,6 +21,7 @@
 import { describe, test, expect, afterEach } from "vitest";
 import {
   LlamaCpp,
+  setNodeLlamaCppModuleForTest,
   withLLMSession,
   withLLMSessionForLlm,
   setDefaultLlamaCpp,
@@ -32,14 +33,24 @@ type FakeEmbedContext = {
 };
 
 type LlmInternals = {
+  _ciMode: boolean;
+  llama: unknown;
   embedContexts: FakeEmbedContext[];
   embedModel: unknown;
+  generateModel: unknown;
+  expandSequence: { disposed: boolean } | null;
+  rerankModel: unknown;
+  rerankContexts: unknown[];
   remoteEmbedder: unknown;
   jevReranker: unknown;
   touchActivity: () => void;
   handleInactivityTimeout: () => void;
-  computeParallelism: () => Promise<number>;
+  computeParallelism: (perContextMB?: number, reserveMB?: number) => Promise<number>;
   threadsPerContext: () => Promise<number>;
+  ensureLlama: () => Promise<unknown>;
+  ensureGenerateModel: () => Promise<unknown>;
+  ensureRerankModel: () => Promise<unknown>;
+  ensureRerankContexts: () => Promise<unknown[]>;
 };
 
 /**
@@ -51,9 +62,16 @@ type LlmInternals = {
 function hasLlmTestSeam(value: unknown): value is LlmInternals {
   if (typeof value !== "object" || value === null) return false;
   return (
+    "_ciMode" in value &&
+    "llama" in value &&
     "embedContexts" in value &&
     Array.isArray(value.embedContexts) &&
     "embedModel" in value &&
+    "generateModel" in value &&
+    "expandSequence" in value &&
+    "rerankModel" in value &&
+    "rerankContexts" in value &&
+    Array.isArray(value.rerankContexts) &&
     "remoteEmbedder" in value &&
     "jevReranker" in value &&
     "touchActivity" in value &&
@@ -63,7 +81,15 @@ function hasLlmTestSeam(value: unknown): value is LlmInternals {
     "computeParallelism" in value &&
     typeof value.computeParallelism === "function" &&
     "threadsPerContext" in value &&
-    typeof value.threadsPerContext === "function"
+    typeof value.threadsPerContext === "function" &&
+    "ensureLlama" in value &&
+    typeof value.ensureLlama === "function" &&
+    "ensureGenerateModel" in value &&
+    typeof value.ensureGenerateModel === "function" &&
+    "ensureRerankModel" in value &&
+    typeof value.ensureRerankModel === "function" &&
+    "ensureRerankContexts" in value &&
+    typeof value.ensureRerankContexts === "function"
   );
 }
 
@@ -532,5 +558,309 @@ describe("LlamaCpp resource lifecycle", () => {
     await disposal;
 
     expect(llm.lifecycleState).toBe("disposed");
+  });
+
+  test("expandQuery pools grammar/context, disposes chat session without sequence, resets on error, and unloads on idle", async () => {
+    const events: string[] = [];
+    let ctxCount = 0;
+    let promptCalls = 0;
+
+    const createFakeExpandContext = () => {
+      const id = ++ctxCount;
+      const sequence = {
+        nextTokenIndex: 0,
+        disposed: false,
+        clearHistory: async () => {
+          events.push(`clearHistory:${id}`);
+          sequence.nextTokenIndex = 0;
+        },
+        eraseContextTokenRanges: async () => {
+          events.push(`erase:${id}`);
+          sequence.nextTokenIndex = 0;
+        },
+        dispose: async () => {
+          sequence.disposed = true;
+          events.push(`disposeSeq:${id}`);
+        },
+      };
+      return {
+        getSequence: () => sequence,
+        dispose: async () => {
+          events.push(`disposeCtx:${id}`);
+        },
+      };
+    };
+
+    const fakeGenModel = {
+      createContext: async () => {
+        events.push(`createCtx:${ctxCount + 1}`);
+        return createFakeExpandContext();
+      },
+      dispose: async () => {},
+    };
+
+    const llm = new LlamaCpp({ inactivityTimeoutMs: 0 });
+    const seam = internals(llm);
+    seam._ciMode = false;
+    const fakeLlama = {
+      createGrammar: async () => {
+        events.push("createGrammar");
+        return { grammar: "mock" };
+      },
+      dispose: async () => {},
+    };
+    seam.llama = fakeLlama;
+    seam.generateModel = fakeGenModel;
+    seam.ensureLlama = async () => fakeLlama;
+    seam.ensureGenerateModel = async () => fakeGenModel;
+
+    setNodeLlamaCppModuleForTest({
+      LlamaLogLevel: { error: "error" },
+      resolveModelFile: async () => "",
+      getLlama: async () => {
+        throw new Error("getLlama should not be called when ensureLlama is stubbed");
+      },
+      LlamaChatSession: class {
+        private seq: { nextTokenIndex: number };
+        constructor(opts: { contextSequence: unknown }) {
+          if (typeof opts.contextSequence !== "object" || opts.contextSequence === null || !("nextTokenIndex" in opts.contextSequence)) {
+            throw new Error("expected contextSequence with nextTokenIndex");
+          }
+          this.seq = opts.contextSequence as { nextTokenIndex: number };
+        }
+        async prompt() {
+          promptCalls++;
+          this.seq.nextTokenIndex = 42;
+          if (promptCalls === 3) {
+            throw new Error("simulated decode error");
+          }
+          return "lex: alpha test\nvec: alpha semantic test\n";
+        }
+        dispose(opts?: { disposeSequence?: boolean }) {
+          events.push(`sessionDispose:${String(opts?.disposeSequence)}`);
+        }
+      },
+    });
+
+    try {
+      const first = await llm.expandQuery("alpha");
+      expect(first.length).toBe(2);
+      const second = await llm.expandQuery("alpha");
+      expect(second.length).toBe(2);
+
+      // Grammar and context allocated once; second call clears history and disposes each chat session safely.
+      expect(events).toEqual([
+        "createGrammar",
+        "createCtx:1",
+        "sessionDispose:false",
+        "clearHistory:1",
+        "sessionDispose:false",
+      ]);
+
+      // Error resets the broken pooled context and falls back cleanly.
+      const errored = await llm.expandQuery("alpha");
+      expect(errored).toEqual([
+        { type: "lex", text: "alpha" },
+        { type: "vec", text: "alpha" },
+      ]);
+      expect(events).toContain("disposeSeq:1");
+      expect(events).toContain("disposeCtx:1");
+
+      // Next call creates fresh context #2; if its sequence becomes disposed externally,
+      // the next expandQuery must dispose stale context #2 before allocating context #3.
+      await llm.expandQuery("alpha");
+      expect(events).toContain("createCtx:2");
+      if (seam.expandSequence) seam.expandSequence.disposed = true;
+      await llm.expandQuery("alpha");
+      expect(events).toContain("disposeCtx:2");
+      expect(events).toContain("createCtx:3");
+
+      await llm.unloadIdleResources();
+      expect(events.slice(-2)).toEqual(["disposeSeq:3", "disposeCtx:3"]);
+      await llm.dispose();
+    } finally {
+      setNodeLlamaCppModuleForTest(null);
+    }
+  });
+
+  test("expandQuery serializes overlapping concurrent calls and computeParallelism caps CPU large models at 2", async () => {
+    const llm = new LlamaCpp({ inactivityTimeoutMs: 0 });
+    const seam = internals(llm);
+    seam._ciMode = false;
+    seam.llama = {
+      gpu: false,
+      cpuMathCores: 32,
+      createGrammar: async () => ({ grammar: true }),
+      dispose: async () => {},
+    };
+    seam.ensureLlama = async () => seam.llama;
+
+    // CPU parallelism cap: >2000 MB/context caps at 2; <=2000 MB/context allows up to 4.
+    const prevParallel = process.env.QMD_EMBED_PARALLELISM;
+    delete process.env.QMD_EMBED_PARALLELISM;
+    try {
+      expect(await seam.computeParallelism(2500)).toBe(2);
+      expect(await seam.computeParallelism(1000)).toBe(4);
+    } finally {
+      if (prevParallel === undefined) delete process.env.QMD_EMBED_PARALLELISM;
+      else process.env.QMD_EMBED_PARALLELISM = prevParallel;
+    }
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const seq = {
+      nextTokenIndex: 0,
+      disposed: false,
+      clearHistory: async () => { seq.nextTokenIndex = 0; },
+      dispose: () => { seq.disposed = true; },
+    };
+    seam.ensureGenerateModel = async () => ({
+      createContext: async () => ({
+        getSequence: () => seq,
+        dispose: async () => {},
+      }),
+      dispose: async () => {},
+    });
+    setNodeLlamaCppModuleForTest({
+      LlamaLogLevel: { error: "error" },
+      resolveModelFile: async () => "",
+      getLlama: async () => {
+        throw new Error("getLlama should not be called when ensureLlama is stubbed");
+      },
+      LlamaChatSession: class {
+        async prompt(promptText: string) {
+          inFlight++;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          await new Promise(resolve => setTimeout(resolve, 15));
+          inFlight--;
+          const term = promptText.includes("q2") ? "q2" : "q1";
+          return `lex: ${term} concurrent\nvec: ${term} concurrent\n`;
+        }
+        dispose() {}
+      },
+    });
+    try {
+      const [a, b] = await Promise.all([llm.expandQuery("q1"), llm.expandQuery("q2")]);
+      expect(a.some(q => q.text.includes("concurrent"))).toBe(true);
+      expect(b.some(q => q.text.includes("concurrent"))).toBe(true);
+      expect(maxInFlight).toBe(1);
+    } finally {
+      setNodeLlamaCppModuleForTest(null);
+      await llm.dispose();
+    }
+  });
+
+  test("rerank preserves exact file-to-score mapping across LPT-balanced multi-context buckets", async () => {
+    const llm = new LlamaCpp({ inactivityTimeoutMs: 0 });
+    const seam = internals(llm);
+    seam._ciMode = false;
+    const fakeRerankModel = {
+      tokenize: (text: string) => Array.from({ length: text.length }, (_, i) => i + 1),
+      detokenize: (tokens: readonly number[]) => "t".repeat(tokens.length),
+      dispose: async () => {},
+    };
+    const scoreText = (text: string) => {
+      const match = /^id=(\d+):/.exec(text);
+      return match ? Number(match[1]) / 100 : 0;
+    };
+    const makeRankCtx = () => ({
+      rankAll: async (_query: string, texts: string[]) => texts.map(scoreText),
+      dispose: async () => {},
+    });
+    seam.rerankModel = fakeRerankModel;
+    seam.rerankContexts = [makeRankCtx(), makeRankCtx()];
+    seam.ensureRerankModel = async () => fakeRerankModel;
+    seam.ensureRerankContexts = async () => seam.rerankContexts;
+
+    const docs = [
+      { file: "short.md", text: "id=10: tiny" },
+      { file: "long.md", text: `id=90: ${"x".repeat(400)}` },
+      { file: "mid.md", text: `id=50: ${"y".repeat(120)}` },
+      { file: "tiny2.md", text: "id=70: ok" },
+      { file: "long2.md", text: `id=30: ${"z".repeat(350)}` },
+    ];
+    const res = await llm.rerank("query", docs);
+    expect(res.results.map(r => [r.file, r.score])).toEqual([
+      ["long.md", 0.9],
+      ["tiny2.md", 0.7],
+      ["mid.md", 0.5],
+      ["long2.md", 0.3],
+      ["short.md", 0.1],
+    ]);
+    await llm.dispose();
+  });
+
+  test("ensureRerankContexts uses single batchSize=1024 context on GPU and pooled default contexts on CPU", async () => {
+    const prevForceCpu = process.env.QMD_FORCE_CPU;
+    const prevLlamaGpu = process.env.QMD_LLAMA_GPU;
+    delete process.env.QMD_FORCE_CPU;
+    delete process.env.QMD_LLAMA_GPU;
+    try {
+      const gpuCalls: Record<string, unknown>[] = [];
+      const gpuLlm = new LlamaCpp({ inactivityTimeoutMs: 0 });
+      const gpuSeam = internals(gpuLlm);
+      gpuSeam.llama = { gpu: "vulkan", dispose: async () => {} };
+      gpuSeam.ensureRerankModel = async () => ({
+        createRankingContext: async (opts: Record<string, unknown>) => {
+          gpuCalls.push(opts);
+          return { dispose: async () => {} };
+        },
+        dispose: async () => {},
+      });
+      gpuSeam.computeParallelism = async () => 4;
+      await gpuSeam.ensureRerankContexts();
+      expect(gpuCalls).toEqual([{ contextSize: 4096, batchSize: 1024 }]);
+      await gpuLlm.dispose();
+
+      const cpuCalls: Record<string, unknown>[] = [];
+      const cpuLlm = new LlamaCpp({ inactivityTimeoutMs: 0 });
+      const cpuSeam = internals(cpuLlm);
+      cpuSeam.llama = { gpu: false, dispose: async () => {} };
+      cpuSeam.ensureRerankModel = async () => ({
+        createRankingContext: async (opts: Record<string, unknown>) => {
+          cpuCalls.push(opts);
+          return { dispose: async () => {} };
+        },
+        dispose: async () => {},
+      });
+      cpuSeam.computeParallelism = async () => 3;
+      await cpuSeam.ensureRerankContexts();
+      expect(cpuCalls).toEqual([
+        { contextSize: 4096 },
+        { contextSize: 4096 },
+        { contextSize: 4096 },
+      ]);
+      await cpuLlm.dispose();
+
+      // Forced CPU over a packaged GPU binding (e.g. QMD_FORCE_CPU=1 on Metal) must stay in CPU pooled mode.
+      process.env.QMD_FORCE_CPU = "1";
+      const forcedCpuCalls: Record<string, unknown>[] = [];
+      const forcedCpuLlm = new LlamaCpp({ inactivityTimeoutMs: 0 });
+      try {
+        const forcedSeam = internals(forcedCpuLlm);
+        forcedSeam.llama = { gpu: "metal", dispose: async () => {} };
+        forcedSeam.ensureRerankModel = async () => ({
+          createRankingContext: async (opts: Record<string, unknown>) => {
+            forcedCpuCalls.push(opts);
+            return { dispose: async () => {} };
+          },
+          dispose: async () => {},
+        });
+        forcedSeam.computeParallelism = async () => 3;
+        await forcedSeam.ensureRerankContexts();
+        expect(forcedCpuCalls).toEqual([
+          { contextSize: 4096 },
+          { contextSize: 4096 },
+          { contextSize: 4096 },
+        ]);
+      } finally {
+        await forcedCpuLlm.dispose();
+      }
+    } finally {
+      if (prevForceCpu === undefined) delete process.env.QMD_FORCE_CPU;
+      else process.env.QMD_FORCE_CPU = prevForceCpu;
+      if (prevLlamaGpu === undefined) delete process.env.QMD_LLAMA_GPU;
+      else process.env.QMD_LLAMA_GPU = prevLlamaGpu;
+    }
   });
 });
