@@ -1790,7 +1790,7 @@ export type Store = {
 
   // Search
   searchFTS: (query: string, limit?: number, collectionName?: string | readonly string[], filter?: MetadataFilter) => SearchResult[];
-  searchVec: (query: string, model: string, limit?: number, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], filter?: MetadataFilter) => Promise<SearchResult[]>;
+  searchVec: (query: string, model: string, limit?: number, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], filter?: MetadataFilter, intent?: string) => Promise<SearchResult[]>;
 
   // Query expansion & reranking
   expandQuery: (query: string, model?: string) => Promise<ExpandedQuery[]>;
@@ -3126,7 +3126,7 @@ export function createStore(dbPath?: string): Store {
 
     // Search
     searchFTS: (query: string, limit?: number, collectionName?: string | readonly string[], filter?: MetadataFilter) => searchFTS(db, query, limit, collectionName, filter),
-    searchVec: (query: string, model: string, limit?: number, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], filter?: MetadataFilter) => searchVec(db, query, model, limit, collectionName, session, precomputedEmbedding, getLlm(store), filter),
+    searchVec: (query: string, model: string, limit?: number, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], filter?: MetadataFilter, intent?: string) => searchVec(db, query, model, limit, collectionName, session, precomputedEmbedding, getLlm(store), filter, intent),
 
     // Query expansion & reranking
     expandQuery: (query: string, model?: string) => expandQuery(query, model ?? store.llm?.generateModelName ?? DEFAULT_QUERY_MODEL, db, store.llm),
@@ -3311,8 +3311,8 @@ export type HybridQueryExplain = {
   vectorScores: number[];
   rrf: {
     rank: number;          // Rank after RRF fusion (1-indexed)
-    positionScore: number; // 1 / rank used in position-aware blending
-    weight: number;        // Position-aware RRF weight (0.75 / 0.60 / 0.40)
+    positionScore: number; // Normalized RRF prior in (0, 1] used in monotonic blending
+    weight: number;        // RRF blending weight (RRF_BLEND_WEIGHT = 0.25)
     baseScore: number;
     topRankBonus: number;
     totalScore: number;
@@ -5607,12 +5607,12 @@ function assertRemoteEmbeddingBoundary(db: Database, model: string, collectionNa
   if (foreign) throw new Error("Vector space mismatch; re-embed the selected collections with the configured model");
 }
 
-export async function searchVec(db: Database, query: string, model: string, limit: number = 20, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], llm?: LlamaCpp, filter?: MetadataFilter): Promise<SearchResult[]> {
+export async function searchVec(db: Database, query: string, model: string, limit: number = 20, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], llm?: LlamaCpp, filter?: MetadataFilter, intent?: string): Promise<SearchResult[]> {
   if (!hasVectorIndex(db)) return [];
   // No read transaction spans HTTP. Fail before paying for a query, then
   // recheck after the await in the SAME snapshot as KNN and document resolution.
   assertRemoteEmbeddingBoundary(db, model, collectionName, filter);
-  const embedding = precomputedEmbedding ?? await getEmbedding(query, model, true, session, llm);
+  const embedding = precomputedEmbedding ?? await getEmbedding(query, model, true, session, llm, intent);
   if (!embedding) return [];
   session?.signal.throwIfAborted();
 
@@ -5689,9 +5689,9 @@ function searchVecSnapshot(db: Database, embedding: number[], limit: number, col
 // Embeddings
 // =============================================================================
 
-async function getEmbedding(text: string, model: string, isQuery: boolean, session?: ILLMSession, llmOverride?: LlamaCpp): Promise<number[] | null> {
+async function getEmbedding(text: string, model: string, isQuery: boolean, session?: ILLMSession, llmOverride?: LlamaCpp, intent?: string): Promise<number[] | null> {
   // Format text using the appropriate prompt template
-  const formattedText = isQuery ? formatQueryForEmbedding(text, model) : formatDocForEmbedding(text, undefined, model);
+  const formattedText = isQuery ? formatQueryForEmbedding(text, model, intent) : formatDocForEmbedding(text, undefined, model);
   const result = session
     ? await session.embed(formattedText, { model, isQuery })
     : await (llmOverride ?? getDefaultLlamaCpp()).embed(formattedText, { model, isQuery });
@@ -6870,7 +6870,7 @@ export interface HybridQueryOptions {
   filter?: MetadataFilter;  // metadata filter applied to every retrieval call
   limit?: number;           // default 10
   minScore?: number;        // default 0
-  candidateLimit?: number;  // default RERANK_CANDIDATE_LIMIT
+  candidateLimit?: number;  // default adaptive min(40, max(limit * 2, 20)) when reranking; max(40, limit) when skipRerank is true
   explain?: boolean;        // include backend/RRF/rerank score traces
   intent?: string;          // domain intent hint for disambiguation
   skipRerank?: boolean;     // skip LLM reranking, use only RRF scores
@@ -6927,17 +6927,691 @@ export function getHybridRrfWeights(rankedListMeta: RankedListMeta[]): number[] 
 }
 
 /**
+ * RRF list weights for structuredSearch.
+ *
+ * Mirrors getHybridRrfWeights: the primary lexical list and the primary vector
+ * list each receive 2x weight regardless of list ordering, while additional
+ * expansions stay at 1x.
+ */
+export function getStructuredRrfWeights(rankedListMeta: RankedListMeta[]): number[] {
+  let primaryFtsIdx = -1;
+  let primaryVecIdx = -1;
+  let firstAnyVecIdx = -1;
+  for (let i = 0; i < rankedListMeta.length; i++) {
+    const meta = rankedListMeta[i]!;
+    if (meta.source === "fts" && primaryFtsIdx === -1) {
+      primaryFtsIdx = i;
+    } else if (meta.source === "vec") {
+      if (firstAnyVecIdx === -1) firstAnyVecIdx = i;
+      if (meta.queryType === "vec" && primaryVecIdx === -1) primaryVecIdx = i;
+    }
+  }
+  const boostedVecIdx = primaryVecIdx !== -1 ? primaryVecIdx : firstAnyVecIdx;
+  return rankedListMeta.map((_, i) => (i === primaryFtsIdx || i === boostedVecIdx) ? 2.0 : 1.0);
+}
+
+const SEARCH_STOPWORDS = new Set([
+  "a", "an", "the", "and", "or", "but", "if", "then", "else",
+  "when", "where", "why", "how", "what", "which", "who", "whom", "whose",
+  "is", "am", "are", "was", "were", "be", "been", "being",
+  "have", "has", "had", "do", "does", "did",
+  "will", "would", "shall", "should", "can", "could", "may", "might", "must",
+  "to", "of", "in", "on", "at", "by", "for", "with", "about", "against",
+  "between", "into", "through", "during", "before", "after", "above", "below",
+  "from", "up", "down", "out", "off", "over", "under", "again", "further", "once",
+  "here", "there", "this", "that", "these", "those",
+  "it", "its", "they", "them", "their", "we", "our", "you", "your",
+  "i", "me", "my", "he", "him", "his", "she", "her",
+  "as", "so", "than", "too", "very", "just", "also", "only", "own", "same", "such",
+  "vs", "versus",
+]);
+
+const MAX_RERANK_PASSAGE_CHARS = 1500;
+const RERANK_WINDOW_LEAD_CHARS = 300;
+const EXPANSION_WEIGHT_CHUNK = 0.35;
+const VEC_ANCHOR_BONUS_CHUNK = 1.5;
+const RRF_BLEND_WEIGHT = 0.25;
+
+/**
+ * Normalize one whitespace-delimited query token for chunk/passage matching:
+ * strip outer clause punctuation while keeping meaningful symbolic identifier
+ * characters such as trailing `+`/`#` (`C++`, `C#`, `F#`, `g++`) and leading
+ * `.` before an alphanumeric (`.NET`, `.env`).
+ */
+function normalizeChunkTerm(raw: string): string {
+  let token = raw.replace(/^[^\p{L}\p{N}.]+|[^\p{L}\p{N}+#]+$/gu, "");
+  while (token.startsWith(".") && !/^\.[\p{L}\p{N}]/u.test(token)) {
+    token = token.replace(/^\.+/u, "").replace(/^[^\p{L}\p{N}.]+/u, "");
+  }
+  return /[\p{L}\p{N}]/u.test(token) ? token : "";
+}
+
+/**
+ * Extract normalized lowercase content terms for chunk and passage selection.
+ * Preserves 2-char acronyms (AI, ML, CI, CD, DB) and symbolic identifiers
+ * (C++, C#, F#, .NET, .env) while stripping English stopwords. Falls back to
+ * all non-empty tokens when a query consists solely of stopwords.
+ */
+function extractChunkSearchTerms(query: string): string[] {
+  const rawTokens = query
+    .toLowerCase()
+    .split(/\s+/)
+    .map(normalizeChunkTerm)
+    .filter(t => t.length > 0);
+  const content: string[] = [];
+  const seen = new Set<string>();
+  for (const token of rawTokens) {
+    if (token.length >= 2 && !SEARCH_STOPWORDS.has(token) && !seen.has(token)) {
+      seen.add(token);
+      content.push(token);
+    }
+  }
+  if (content.length > 0) return content;
+  return Array.from(new Set(rawTokens));
+}
+
+/**
+ * Find the nearest markdown heading (`#`..`####`) preceding `offset` in `body`,
+ * ignoring `#` lines inside fenced code blocks.
+ */
+function findNearestMarkdownHeading(body: string, offset: number): string | null {
+  if (offset <= 0) return null;
+  const prefix = body.slice(0, Math.min(offset, body.length));
+  const lines = prefix.split("\n");
+  let inFence = false;
+  let heading: string | null = null;
+  for (const line of lines) {
+    const trimmed = line.trimStart();
+    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence && /^#{1,4}\s+\S/.test(trimmed)) {
+      heading = trimmed.replace(/^#+\s+/, "").trim();
+    }
+  }
+  return heading;
+}
+
+const MAX_LONG_LINE_OCCURRENCES_PER_TERM = 256;
+const CHUNK_WEIGHT_SCALE = 100;
+const PRIMARY_WEIGHT_UNITS = CHUNK_WEIGHT_SCALE;
+const INTENT_WEIGHT_UNITS = Math.round(INTENT_WEIGHT_CHUNK * CHUNK_WEIGHT_SCALE);
+const EXPANSION_WEIGHT_UNITS = Math.round(EXPANSION_WEIGHT_CHUNK * CHUNK_WEIGHT_SCALE);
+
+function buildTermWeightUnits(
+  primaryTerms: readonly string[],
+  intentTerms: readonly string[],
+  expansionTerms: readonly string[],
+): Map<string, number> {
+  const weights = new Map<string, number>();
+  for (const t of primaryTerms) if (t) weights.set(t, PRIMARY_WEIGHT_UNITS);
+  for (const t of intentTerms) {
+    if (t && (weights.get(t) ?? 0) < INTENT_WEIGHT_UNITS) weights.set(t, INTENT_WEIGHT_UNITS);
+  }
+  for (const t of expansionTerms) {
+    if (t && (weights.get(t) ?? 0) < EXPANSION_WEIGHT_UNITS) weights.set(t, EXPANSION_WEIGHT_UNITS);
+  }
+  return weights;
+}
+
+/**
+ * Find the highest-scoring local term cluster that fits inside `maxWindowChars`
+ * within a single long unwrapped line, using exact integer weight units (no
+ * binary64 drift) and a monotonic max-end deque (preserving enclosing spans
+ * when shorter terms nest inside longer ones).
+ */
+function findBestLineWindowMatch(
+  lineLower: string,
+  termWeightUnits: ReadonlyMap<string, number>,
+  maxWindowChars: number,
+): { scoreUnits: number; clusterStart: number; clusterEnd: number } {
+  if (termWeightUnits.size === 0) return { scoreUnits: 0, clusterStart: 0, clusterEnd: 0 };
+
+  const terms = Array.from(termWeightUnits.entries());
+  const occurrences: { start: number; end: number; termIdx: number; weightUnits: number }[] = [];
+  for (let termIdx = 0; termIdx < terms.length; termIdx++) {
+    const [term, weightUnits] = terms[termIdx]!;
+    let from = 0;
+    let count = 0;
+    while (count < MAX_LONG_LINE_OCCURRENCES_PER_TERM) {
+      const idx = lineLower.indexOf(term, from);
+      if (idx === -1) break;
+      occurrences.push({ start: idx, end: idx + term.length, termIdx, weightUnits });
+      from = idx + Math.max(1, term.length);
+      count++;
+    }
+  }
+  if (occurrences.length === 0) return { scoreUnits: 0, clusterStart: 0, clusterEnd: 0 };
+
+  occurrences.sort((a, b) => a.start - b.start || a.end - b.end);
+  const counts = new Int32Array(terms.length);
+  // Monotonic decreasing deque of occurrence indices by `.end` so
+  // occurrences[endDeque[dqHead]].end === max_{i in [left..right]} occurrences[i].end.
+  const endDeque: number[] = [];
+  let dqHead = 0;
+  let left = 0;
+  let distinctWeightUnits = 0;
+  let bestScoreUnits = 0;
+  let bestSpan = Number.POSITIVE_INFINITY;
+  let bestStart = 0;
+  let bestEnd = 0;
+
+  for (let right = 0; right < occurrences.length; right++) {
+    const rightOcc = occurrences[right]!;
+    if (counts[rightOcc.termIdx] === 0) distinctWeightUnits += rightOcc.weightUnits;
+    counts[rightOcc.termIdx]!++;
+    while (endDeque.length > dqHead && occurrences[endDeque[endDeque.length - 1]!]!.end <= rightOcc.end) {
+      endDeque.pop();
+    }
+    endDeque.push(right);
+
+    while (left < right) {
+      while (dqHead < endDeque.length && endDeque[dqHead]! < left) dqHead++;
+      const curEnd = occurrences[endDeque[dqHead]!]!.end;
+      if (curEnd - occurrences[left]!.start <= maxWindowChars) break;
+      const leftOcc = occurrences[left]!;
+      counts[leftOcc.termIdx]!--;
+      if (counts[leftOcc.termIdx] === 0) distinctWeightUnits -= leftOcc.weightUnits;
+      left++;
+    }
+    // Tighten left past redundant duplicate occurrences of the same term so the
+    // cluster span stays compact around the true co-occurrence site.
+    while (left < right && counts[occurrences[left]!.termIdx]! > 1) {
+      counts[occurrences[left]!.termIdx]!--;
+      left++;
+    }
+    while (dqHead < endDeque.length && endDeque[dqHead]! < left) dqHead++;
+
+    const start = occurrences[left]!.start;
+    const end = occurrences[endDeque[dqHead]!]!.end;
+    const span = end - start;
+    if (
+      distinctWeightUnits > bestScoreUnits ||
+      (distinctWeightUnits === bestScoreUnits && span < bestSpan)
+    ) {
+      bestScoreUnits = distinctWeightUnits;
+      bestSpan = span;
+      bestStart = start;
+      bestEnd = end;
+    }
+  }
+  return { scoreUnits: bestScoreUnits, clusterStart: bestStart, clusterEnd: bestEnd };
+}
+
+/**
+ * Build a focused, context-bearing passage for cross-encoder reranking.
+ *
+ * Trims long chunks (~3,600 chars) to a line-aligned ~1,500-char window centered
+ * on the highest-scoring lexical or vector-matched region and prepends document
+ * title and nearest section heading when absent from the window start. This both
+ * improves cross-encoder discrimination and cuts O(L^2) rerank prefill cost.
+ */
+function buildRerankPassage(
+  body: string,
+  title: string,
+  chunk: { text: string; pos: number },
+  primaryTerms: readonly string[],
+  intentTerms: readonly string[],
+  expansionTerms: readonly string[],
+  vecChunkPos?: number,
+): string {
+  let windowText = chunk.text;
+  let windowOffset = chunk.pos;
+  let anchorInWindow = 0;
+
+  if (chunk.text.length > MAX_RERANK_PASSAGE_CHARS) {
+    const lines = chunk.text.split("\n");
+    const lineStarts: number[] = new Array<number>(lines.length);
+    const maxLongLineWindow = MAX_RERANK_PASSAGE_CHARS - 120;
+    const termWeightUnits = buildTermWeightUnits(primaryTerms, intentTerms, expansionTerms);
+    let cursor = 0;
+    let bestLineIdx = -1;
+    let bestLineScoreUnits = 0;
+    let bestLineClusterStart = 0;
+    let bestLineClusterEnd = 0;
+
+    for (let i = 0; i < lines.length; i++) {
+      lineStarts[i] = cursor;
+      const line = lines[i]!;
+      cursor += line.length + 1;
+      const lineLower = line.toLowerCase();
+      if (lineLower.length > maxLongLineWindow) {
+        const local = findBestLineWindowMatch(
+          lineLower,
+          termWeightUnits,
+          maxLongLineWindow,
+        );
+        if (local.scoreUnits > bestLineScoreUnits) {
+          bestLineScoreUnits = local.scoreUnits;
+          bestLineIdx = i;
+          bestLineClusterStart = local.clusterStart;
+          bestLineClusterEnd = local.clusterEnd;
+        }
+        continue;
+      }
+
+      let scoreUnits = 0;
+      let earliestPrimaryCol = Number.POSITIVE_INFINITY;
+      let earliestAnyCol = Number.POSITIVE_INFINITY;
+      for (const [term, weightUnits] of termWeightUnits) {
+        const idx = lineLower.indexOf(term);
+        if (idx !== -1) {
+          scoreUnits += weightUnits;
+          if (weightUnits === PRIMARY_WEIGHT_UNITS) {
+            if (idx < earliestPrimaryCol) earliestPrimaryCol = idx;
+          } else if (idx < earliestAnyCol) {
+            earliestAnyCol = idx;
+          }
+        }
+      }
+      if (scoreUnits > bestLineScoreUnits) {
+        bestLineScoreUnits = scoreUnits;
+        bestLineIdx = i;
+        const matchCol = Number.isFinite(earliestPrimaryCol)
+          ? earliestPrimaryCol
+          : Number.isFinite(earliestAnyCol)
+            ? earliestAnyCol
+            : 0;
+        bestLineClusterStart = matchCol;
+        bestLineClusterEnd = matchCol;
+      }
+    }
+
+    let anchorLocalOffset = 0;
+    let anchorEndLocalOffset = 0;
+    if (bestLineIdx >= 0) {
+      anchorLocalOffset = lineStarts[bestLineIdx]! + bestLineClusterStart;
+      anchorEndLocalOffset = lineStarts[bestLineIdx]! + bestLineClusterEnd;
+    } else if (
+      vecChunkPos !== undefined &&
+      vecChunkPos >= chunk.pos &&
+      vecChunkPos < chunk.pos + chunk.text.length
+    ) {
+      anchorLocalOffset = vecChunkPos - chunk.pos;
+      anchorEndLocalOffset = anchorLocalOffset;
+    }
+
+    const desiredStart = Math.max(
+      0,
+      anchorEndLocalOffset - MAX_RERANK_PASSAGE_CHARS,
+      Math.min(
+        anchorLocalOffset - RERANK_WINDOW_LEAD_CHARS,
+        Math.max(0, chunk.text.length - MAX_RERANK_PASSAGE_CHARS),
+      ),
+    );
+    // Align window start to the nearest line boundary at or after desiredStart,
+    // snapping backward to a preceding newline only when the full matched cluster
+    // still fits inside the focused window (preserving long unwrapped lines).
+    let startIdx = 0;
+    if (desiredStart > 0) {
+      const nl = chunk.text.indexOf("\n", desiredStart);
+      if (nl !== -1 && nl + 1 <= anchorLocalOffset) {
+        startIdx = nl + 1;
+      } else {
+        const prevNl = chunk.text.lastIndexOf("\n", desiredStart);
+        if (
+          prevNl !== -1 &&
+          anchorEndLocalOffset - (prevNl + 1) <= MAX_RERANK_PASSAGE_CHARS &&
+          anchorLocalOffset - (prevNl + 1) <= MAX_RERANK_PASSAGE_CHARS - RERANK_WINDOW_LEAD_CHARS
+        ) {
+          startIdx = prevNl + 1;
+        } else {
+          startIdx = desiredStart;
+          const nextSpace = chunk.text.indexOf(" ", desiredStart);
+          if (nextSpace !== -1 && nextSpace + 1 < anchorLocalOffset && nextSpace - desiredStart <= 40) {
+            startIdx = nextSpace + 1;
+          }
+        }
+      }
+    }
+    let endIdx = Math.min(chunk.text.length, startIdx + MAX_RERANK_PASSAGE_CHARS);
+    if (endIdx < chunk.text.length) {
+      const lastNl = chunk.text.lastIndexOf("\n", endIdx);
+      if (lastNl >= anchorEndLocalOffset && lastNl > startIdx + Math.floor(MAX_RERANK_PASSAGE_CHARS * 0.6)) {
+        endIdx = lastNl;
+      }
+    }
+    windowText = chunk.text.slice(startIdx, endIdx).trim();
+    windowOffset = chunk.pos + startIdx;
+    anchorInWindow = Math.max(0, anchorLocalOffset - startIdx);
+  }
+
+  const headLower = windowText.slice(0, 160).toLowerCase();
+  const headerLines: string[] = [];
+  const cleanTitle = title.trim();
+  if (cleanTitle && !headLower.includes(cleanTitle.toLowerCase())) {
+    headerLines.push(`Title: ${cleanTitle}`);
+  }
+  // Skip prepending an earlier section's heading when the window itself already
+  // introduces its own markdown heading (anywhere in an untrimmed short chunk,
+  // or before/at the matched anchor region in a trimmed window).
+  const headingCheckSlice = chunk.text.length > MAX_RERANK_PASSAGE_CHARS
+    ? windowText.slice(0, Math.min(windowText.length, anchorInWindow + 120))
+    : windowText;
+  const windowIntroducesHeading = /^#{1,4}\s+\S/m.test(headingCheckSlice);
+  if (!windowIntroducesHeading) {
+    const heading = findNearestMarkdownHeading(body, windowOffset);
+    if (
+      heading &&
+      heading.toLowerCase() !== cleanTitle.toLowerCase() &&
+      !headLower.includes(heading.toLowerCase())
+    ) {
+      headerLines.push(`Section: ${heading}`);
+    }
+  }
+  return headerLines.length > 0 ? `${headerLines.join("\n")}\n\n${windowText}` : windowText;
+}
+
+type SelectedCandidateChunk = {
+  bestChunk: string;
+  bestChunkPos: number;
+  rerankText: string;
+};
+
+/**
+ * Record the highest-scoring vector chunk position for each retrieved file so
+ * chunk selection can anchor on the semantically matched region.
+ */
+function recordVecChunkPositions(
+  target: Map<string, { pos: number; score: number }>,
+  results: readonly SearchResult[],
+  weight: number = 1.0,
+): void {
+  for (const r of results) {
+    if (r.chunkPos === undefined || r.chunkPos < 0) continue;
+    const weightedScore = r.score * weight;
+    const existing = target.get(r.filepath);
+    if (!existing || weightedScore > existing.score) {
+      target.set(r.filepath, { pos: r.chunkPos, score: weightedScore });
+    }
+  }
+}
+
+async function selectCandidateChunks(
+  candidates: readonly RankedResult[],
+  primaryQuery: string,
+  expansionQueries: readonly string[],
+  intent: string | undefined,
+  vecChunkPosByFile: ReadonlyMap<string, { pos: number; score: number }>,
+  chunkStrategy: ChunkStrategy | undefined,
+  signal: AbortSignal | undefined,
+): Promise<Map<string, SelectedCandidateChunk>> {
+  const primaryTerms = extractChunkSearchTerms(primaryQuery);
+  const primarySet = new Set(primaryTerms);
+  const intentTerms = intent ? extractIntentTerms(intent) : [];
+  const expansionTerms: string[] = [];
+  const seenExpansion = new Set<string>(primarySet);
+  for (const eq of expansionQueries) {
+    for (const term of extractChunkSearchTerms(eq)) {
+      if (!seenExpansion.has(term)) {
+        seenExpansion.add(term);
+        expansionTerms.push(term);
+      }
+    }
+  }
+
+  const selected = new Map<string, SelectedCandidateChunk>();
+  for (const cand of candidates) {
+    signal?.throwIfAborted();
+    const chunks = await chunkDocumentAsync(cand.body, undefined, undefined, undefined, cand.file, chunkStrategy);
+    signal?.throwIfAborted();
+    if (chunks.length === 0) continue;
+
+    const vecAnchorPos = vecChunkPosByFile.get(cand.file)?.pos;
+    // content_vectors.pos records the exact start offset `chunks[k].pos` from
+    // chunkDocumentWithBreakPoints, whose consecutive chunks overlap by 540
+    // chars. Match by exact/nearest chunk start offset rather than breaking on
+    // the first overlapping interval so chunk k >= 1 never lands on chunk k - 1.
+    let anchorChunkIdx = -1;
+    if (vecAnchorPos !== undefined) {
+      let bestDist = Infinity;
+      let bestCovers = false;
+      for (let i = 0; i < chunks.length; i++) {
+        const c = chunks[i]!;
+        const dist = Math.abs(c.pos - vecAnchorPos);
+        if (dist === 0) {
+          anchorChunkIdx = i;
+          break;
+        }
+        const covers = vecAnchorPos >= c.pos && vecAnchorPos < c.pos + c.text.length;
+        if ((covers && !bestCovers) || (covers === bestCovers && dist < bestDist)) {
+          bestCovers = covers;
+          bestDist = dist;
+          anchorChunkIdx = i;
+        }
+      }
+    }
+
+    let bestIdx = 0;
+    let bestScore = -1;
+    for (let i = 0; i < chunks.length; i++) {
+      const chunkLower = chunks[i]!.text.toLowerCase();
+      let score = 0;
+      for (const term of primaryTerms) {
+        if (chunkLower.includes(term)) score += 1.0;
+      }
+      for (const term of intentTerms) {
+        if (chunkLower.includes(term)) score += INTENT_WEIGHT_CHUNK;
+      }
+      for (const term of expansionTerms) {
+        if (chunkLower.includes(term)) score += EXPANSION_WEIGHT_CHUNK;
+      }
+      if (i === anchorChunkIdx) {
+        score += VEC_ANCHOR_BONUS_CHUNK;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+
+    const best = chunks[bestIdx]!;
+    selected.set(cand.file, {
+      bestChunk: best.text,
+      bestChunkPos: best.pos,
+      rerankText: buildRerankPassage(
+        cand.body,
+        cand.title,
+        best,
+        primaryTerms,
+        intentTerms,
+        expansionTerms,
+        vecAnchorPos,
+      ),
+    });
+  }
+  return selected;
+}
+
+/**
+ * Smooth, strictly monotonic blend of RRF consensus and cross-encoder probability.
+ *
+ * Guarantees:
+ * - Strictly decreasing in RRF rank and strictly increasing in normalized RRF
+ *   score and reranker probability across [0, 1].
+ * - Top RRF hits retain meaningful consensus protection against reranker noise,
+ *   while high-confidence reranker promotions can genuinely overturn a false-
+ *   positive RRF rank-1 candidate.
+ */
+export function blendRrfAndRerankScore(
+  rrfRank: number,
+  rrfScore: number,
+  maxRrfScore: number,
+  rerankScore: number,
+): { rrfPrior: number; rrfWeight: number; blendedScore: number } {
+  const rank = Math.max(1, rrfRank);
+  const rrfScoreNorm = maxRrfScore > 0 ? Math.min(1, Math.max(0, rrfScore / maxRrfScore)) : 1 / rank;
+  const rrfPrior = 0.5 * (1 / Math.sqrt(rank)) + 0.5 * rrfScoreNorm;
+  const blendedScore = RRF_BLEND_WEIGHT * rrfPrior + (1 - RRF_BLEND_WEIGHT) * rerankScore;
+  return { rrfPrior, rrfWeight: RRF_BLEND_WEIGHT, blendedScore };
+}
+
+/**
+ * Shared finalization stage for hybridQuery and structuredSearch:
+ * reranks (unless skipRerank), blends RRF + reranker scores, deduplicates,
+ * filters by minScore, slices to limit, and resolves per-file context/metadata
+ * only for the surviving final results.
+ */
+async function rerankAndFinalizeCandidates(
+  store: Store,
+  primaryQuery: string,
+  candidates: readonly RankedResult[],
+  docChunkMap: ReadonlyMap<string, SelectedCandidateChunk>,
+  docidMap: ReadonlyMap<string, string>,
+  rrfTraceByFile: ReadonlyMap<string, RRFScoreTrace> | null,
+  options: {
+    limit: number;
+    minScore: number;
+    candidateLimit: number;
+    explain: boolean;
+    intent: string | undefined;
+    skipRerank: boolean;
+    hooks: SearchHooks | undefined;
+    signal: AbortSignal | undefined;
+  },
+): Promise<HybridQueryResult[]> {
+  const { limit, minScore, candidateLimit, explain, intent, skipRerank, hooks, signal } = options;
+
+  type PreContextResult = Omit<HybridQueryResult, "context" | "metadata">;
+  let ranked: PreContextResult[];
+
+  if (skipRerank) {
+    ranked = candidates.map((cand, i) => {
+      const chunkInfo = docChunkMap.get(cand.file);
+      const bestChunk = chunkInfo?.bestChunk || cand.body || "";
+      const bestChunkPos = chunkInfo?.bestChunkPos || 0;
+      const rrfRank = i + 1;
+      const rrfScore = 1 / rrfRank;
+      const trace = rrfTraceByFile?.get(cand.file);
+      const explainData: HybridQueryExplain | undefined = explain ? {
+        ftsScores: trace?.contributions.filter(c => c.source === "fts").map(c => c.backendScore) ?? [],
+        vectorScores: trace?.contributions.filter(c => c.source === "vec").map(c => c.backendScore) ?? [],
+        rrf: {
+          rank: rrfRank,
+          positionScore: rrfScore,
+          weight: 1.0,
+          baseScore: trace?.baseScore ?? 0,
+          topRankBonus: trace?.topRankBonus ?? 0,
+          totalScore: trace?.totalScore ?? 0,
+          contributions: trace?.contributions ?? [],
+        },
+        rerankScore: 0,
+        blendedScore: rrfScore,
+      } : undefined;
+
+      return {
+        file: cand.file,
+        displayPath: cand.displayPath,
+        title: cand.title,
+        body: cand.body,
+        bestChunk,
+        bestChunkPos,
+        score: rrfScore,
+        docid: docidMap.get(cand.file) || "",
+        ...(explainData ? { explain: explainData } : {}),
+      };
+    });
+  } else {
+    const chunksToRerank: { file: string; text: string }[] = [];
+    for (const cand of candidates) {
+      const chunkInfo = docChunkMap.get(cand.file);
+      if (chunkInfo) {
+        chunksToRerank.push({ file: cand.file, text: chunkInfo.rerankText });
+      }
+    }
+
+    hooks?.onRerankStart?.(chunksToRerank.length);
+    const rerankStart = Date.now();
+    const reranked = await store.rerank(primaryQuery, chunksToRerank, undefined, intent, signal);
+    signal?.throwIfAborted();
+    hooks?.onRerankDone?.(Date.now() - rerankStart);
+
+    const candidateMap = new Map(candidates.map((c, i) => [c.file, {
+      displayPath: c.displayPath,
+      title: c.title,
+      body: c.body,
+      rrfRank: i + 1,
+      rrfScore: c.score,
+    }]));
+    const maxRrfScore = candidates[0]?.score ?? 0;
+
+    ranked = reranked.map(r => {
+      const candidate = candidateMap.get(r.file);
+      const rrfRank = candidate?.rrfRank ?? candidateLimit;
+      const rawRrfScore = candidate?.rrfScore ?? 0;
+      const { rrfPrior, rrfWeight, blendedScore } = blendRrfAndRerankScore(
+        rrfRank,
+        rawRrfScore,
+        maxRrfScore,
+        r.score,
+      );
+
+      const chunkInfo = docChunkMap.get(r.file);
+      const bestChunk = chunkInfo?.bestChunk || candidate?.body || "";
+      const bestChunkPos = chunkInfo?.bestChunkPos || 0;
+      const trace = rrfTraceByFile?.get(r.file);
+      const explainData: HybridQueryExplain | undefined = explain ? {
+        ftsScores: trace?.contributions.filter(c => c.source === "fts").map(c => c.backendScore) ?? [],
+        vectorScores: trace?.contributions.filter(c => c.source === "vec").map(c => c.backendScore) ?? [],
+        rrf: {
+          rank: rrfRank,
+          positionScore: rrfPrior,
+          weight: rrfWeight,
+          baseScore: trace?.baseScore ?? 0,
+          topRankBonus: trace?.topRankBonus ?? 0,
+          totalScore: trace?.totalScore ?? 0,
+          contributions: trace?.contributions ?? [],
+        },
+        rerankScore: r.score,
+        blendedScore,
+      } : undefined;
+
+      return {
+        file: r.file,
+        displayPath: candidate?.displayPath || "",
+        title: candidate?.title || "",
+        body: candidate?.body || "",
+        bestChunk,
+        bestChunkPos,
+        score: blendedScore,
+        docid: docidMap.get(r.file) || "",
+        ...(explainData ? { explain: explainData } : {}),
+      };
+    }).sort((a, b) => b.score - a.score);
+  }
+
+  const seenFiles = new Set<string>();
+  const sliced = ranked
+    .filter(r => {
+      if (seenFiles.has(r.file)) return false;
+      seenFiles.add(r.file);
+      return true;
+    })
+    .filter(r => r.score >= minScore)
+    .slice(0, limit);
+
+  const withContext = sliced.map(r => ({
+    ...r,
+    context: store.getContextForFile(r.file),
+  }));
+  const results = attachResultMetadata(store.db, withContext);
+  signal?.throwIfAborted();
+  return results;
+}
+
+/**
  * Hybrid search: BM25 + vector + query expansion + RRF + chunked reranking.
  *
  * Pipeline:
  * 1. BM25 probe → skip expansion if strong signal
  * 2. expandQuery() → typed query variants (lex/vec/hyde)
  * 3. Type-routed search: original→vector, lex→FTS, vec/hyde→vector
- * 4. RRF fusion → slice to candidateLimit
- * 5. chunkDocument() + keyword-best-chunk selection
- * 6. rerank on chunks (NOT full bodies — O(tokens) trap)
- * 7. Position-aware score blending (RRF rank × reranker score)
- * 8. Dedup by file, filter by minScore, slice to limit
+ * 4. RRF fusion → slice to candidateLimit (adaptive when unspecified)
+ * 5. chunkDocument() + vector-anchored, stopword-filtered passage selection
+ * 6. rerank on focused, heading-contextualized passages (NOT full bodies — O(tokens) trap)
+ * 7. Smooth monotonic RRF + reranker score blending
+ * 8. Dedup by file, filter by minScore, slice to limit, resolve context/metadata for final winners
  */
 export async function hybridQuery(
   store: Store,
@@ -6948,17 +7622,21 @@ export async function hybridQuery(
   signal?.throwIfAborted();
   const limit = options?.limit ?? 10;
   const minScore = options?.minScore ?? 0;
-  const candidateLimit = options?.candidateLimit ?? RERANK_CANDIDATE_LIMIT;
   const collection = options?.collection;
   const filter = options?.filter;
   const explain = options?.explain ?? false;
   const intent = options?.intent;
   const skipRerank = options?.skipRerank ?? false;
+  const candidateLimit = options?.candidateLimit
+    ?? (skipRerank
+      ? Math.max(RERANK_CANDIDATE_LIMIT, limit)
+      : Math.min(RERANK_CANDIDATE_LIMIT, Math.max(limit * 2, 20)));
   const hooks = options?.hooks;
 
   const rankedLists: RankedResult[][] = [];
   const rankedListMeta: RankedListMeta[] = [];
   const docidMap = new Map<string, string>(); // filepath -> docid
+  const vecChunkPosByFile = new Map<string, { pos: number; score: number }>();
   const hasVectors = hasVectorIndex(store.db);
 
   // Step 1: BM25 probe — strong signal skips expensive LLM expansion
@@ -7035,7 +7713,7 @@ export async function hybridQuery(
     const llm = getLlm(store);
     const embedModel = llm.embedModelName;
     assertRemoteEmbeddingBoundary(store.db, embedModel, collection, filter);
-    const textsToEmbed = vecQueries.map(q => formatQueryForEmbedding(q.text, embedModel));
+    const textsToEmbed = vecQueries.map(q => formatQueryForEmbedding(q.text, embedModel, intent));
     hooks?.onEmbedStart?.(textsToEmbed.length);
     const embedStart = Date.now();
     signal?.throwIfAborted();
@@ -7048,22 +7726,27 @@ export async function hybridQuery(
     for (let i = 0; i < vecQueries.length; i++) {
       const embedding = embeddings[i]?.embedding;
       if (!embedding) continue;
-
+      const item = { query: vecQueries[i]!, embedding };
       const vecResults = await store.searchVec(
-        vecQueries[i]!.text, embedModel, 20, collection,
-        undefined, embedding, filter
+        item.query.text, embedModel, 20, collection,
+        undefined, item.embedding, filter, intent
       );
       signal?.throwIfAborted();
       if (vecResults.length > 0) {
         for (const r of vecResults) docidMap.set(r.filepath, r.docid);
+        recordVecChunkPositions(
+          vecChunkPosByFile,
+          vecResults,
+          item.query.queryType === "original" ? 1.15 : 1.0,
+        );
         rankedLists.push(vecResults.map(r => ({
           file: r.filepath, displayPath: r.displayPath,
           title: r.title, body: r.body || "", score: r.score,
         })));
         rankedListMeta.push({
           source: "vec",
-          queryType: vecQueries[i]!.queryType,
-          query: vecQueries[i]!.text,
+          queryType: item.query.queryType,
+          query: item.query.text,
         });
       }
     }
@@ -7092,168 +7775,41 @@ export async function hybridQuery(
 
   if (candidates.length === 0) return [];
 
-  // Step 5: Chunk documents, pick best chunk per doc for reranking.
-  // Reranking full bodies is O(tokens) — the critical perf lesson that motivated this refactor.
-  const queryTerms = query.toLowerCase().split(/\s+/).filter(t => t.length > 2);
-  const intentTerms = intent ? extractIntentTerms(intent) : [];
-  const docChunkMap = new Map<string, { chunks: { text: string; pos: number }[]; bestIdx: number }>();
+  // Step 5: Chunk documents, pick best chunk per doc (anchored on vector match
+  // + stopword-filtered query/intent/expansion terms), and build focused rerank passages.
+  const expansionSubQueries = expanded
+    .filter(q => q.type === "lex" || q.type === "vec")
+    .map(q => q.query);
+  const docChunkMap = await selectCandidateChunks(
+    candidates,
+    query,
+    expansionSubQueries,
+    intent,
+    vecChunkPosByFile,
+    options?.chunkStrategy,
+    signal,
+  );
 
-  const chunkStrategy = options?.chunkStrategy;
-  for (const cand of candidates) {
-    signal?.throwIfAborted();
-    const chunks = await chunkDocumentAsync(cand.body, undefined, undefined, undefined, cand.file, chunkStrategy);
-    signal?.throwIfAborted();
-    if (chunks.length === 0) continue;
-
-    // Pick chunk with most keyword overlap (fallback: first chunk)
-    // Intent terms contribute at INTENT_WEIGHT_CHUNK (0.5) relative to query terms (1.0)
-    let bestIdx = 0;
-    let bestScore = -1;
-    for (let i = 0; i < chunks.length; i++) {
-      const chunkLower = chunks[i]!.text.toLowerCase();
-      let score = queryTerms.reduce((acc, term) => acc + (chunkLower.includes(term) ? 1 : 0), 0);
-      for (const term of intentTerms) {
-        if (chunkLower.includes(term)) score += INTENT_WEIGHT_CHUNK;
-      }
-      if (score > bestScore) { bestScore = score; bestIdx = i; }
-    }
-
-    docChunkMap.set(cand.file, { chunks, bestIdx });
-  }
-
-  if (skipRerank) {
-    // Skip LLM reranking — return candidates scored by RRF only
-    const seenFiles = new Set<string>();
-    const rrfResults = candidates
-      .map((cand, i) => {
-        const chunkInfo = docChunkMap.get(cand.file);
-        const bestIdx = chunkInfo?.bestIdx ?? 0;
-        const bestChunk = chunkInfo?.chunks[bestIdx]?.text || cand.body || "";
-        const bestChunkPos = chunkInfo?.chunks[bestIdx]?.pos || 0;
-        const rrfRank = i + 1;
-        const rrfScore = 1 / rrfRank;
-        const trace = rrfTraceByFile?.get(cand.file);
-        const explainData: HybridQueryExplain | undefined = explain ? {
-          ftsScores: trace?.contributions.filter(c => c.source === "fts").map(c => c.backendScore) ?? [],
-          vectorScores: trace?.contributions.filter(c => c.source === "vec").map(c => c.backendScore) ?? [],
-          rrf: {
-            rank: rrfRank,
-            positionScore: rrfScore,
-            weight: 1.0,
-            baseScore: trace?.baseScore ?? 0,
-            topRankBonus: trace?.topRankBonus ?? 0,
-            totalScore: trace?.totalScore ?? 0,
-            contributions: trace?.contributions ?? [],
-          },
-          rerankScore: 0,
-          blendedScore: rrfScore,
-        } : undefined;
-
-        return {
-          file: cand.file,
-          displayPath: cand.displayPath,
-          title: cand.title,
-          body: cand.body,
-          bestChunk,
-          bestChunkPos,
-          score: rrfScore,
-          context: store.getContextForFile(cand.file),
-          docid: docidMap.get(cand.file) || "",
-          ...(explainData ? { explain: explainData } : {}),
-        };
-      })
-      .filter(r => {
-        if (seenFiles.has(r.file)) return false;
-        seenFiles.add(r.file);
-        return true;
-      })
-      .filter(r => r.score >= minScore)
-      .slice(0, limit);
-    const results = attachResultMetadata(store.db, rrfResults);
-    signal?.throwIfAborted();
-    return results;
-  }
-
-  // Step 6: Rerank chunks (NOT full bodies)
-  const chunksToRerank: { file: string; text: string }[] = [];
-  for (const cand of candidates) {
-    const chunkInfo = docChunkMap.get(cand.file);
-    if (chunkInfo) {
-      chunksToRerank.push({ file: cand.file, text: chunkInfo.chunks[chunkInfo.bestIdx]!.text });
-    }
-  }
-
-  hooks?.onRerankStart?.(chunksToRerank.length);
-  const rerankStart = Date.now();
-  const reranked = await store.rerank(query, chunksToRerank, undefined, intent, signal);
-  signal?.throwIfAborted();
-  hooks?.onRerankDone?.(Date.now() - rerankStart);
-
-  // Step 7: Blend RRF position score with reranker score
-  // Position-aware weights: top retrieval results get more protection from reranker disagreement
-  const candidateMap = new Map(candidates.map(c => [c.file, {
-    displayPath: c.displayPath, title: c.title, body: c.body,
-  }]));
-  const rrfRankMap = new Map(candidates.map((c, i) => [c.file, i + 1]));
-
-  const blended = reranked.map(r => {
-    const rrfRank = rrfRankMap.get(r.file) || candidateLimit;
-    let rrfWeight: number;
-    if (rrfRank <= 3) rrfWeight = 0.75;
-    else if (rrfRank <= 10) rrfWeight = 0.60;
-    else rrfWeight = 0.40;
-    const rrfScore = 1 / rrfRank;
-    const blendedScore = rrfWeight * rrfScore + (1 - rrfWeight) * r.score;
-
-    const candidate = candidateMap.get(r.file);
-    const chunkInfo = docChunkMap.get(r.file);
-    const bestIdx = chunkInfo?.bestIdx ?? 0;
-    const bestChunk = chunkInfo?.chunks[bestIdx]?.text || candidate?.body || "";
-    const bestChunkPos = chunkInfo?.chunks[bestIdx]?.pos || 0;
-    const trace = rrfTraceByFile?.get(r.file);
-    const explainData: HybridQueryExplain | undefined = explain ? {
-      ftsScores: trace?.contributions.filter(c => c.source === "fts").map(c => c.backendScore) ?? [],
-      vectorScores: trace?.contributions.filter(c => c.source === "vec").map(c => c.backendScore) ?? [],
-      rrf: {
-        rank: rrfRank,
-        positionScore: rrfScore,
-        weight: rrfWeight,
-        baseScore: trace?.baseScore ?? 0,
-        topRankBonus: trace?.topRankBonus ?? 0,
-        totalScore: trace?.totalScore ?? 0,
-        contributions: trace?.contributions ?? [],
-      },
-      rerankScore: r.score,
-      blendedScore,
-    } : undefined;
-
-    return {
-      file: r.file,
-      displayPath: candidate?.displayPath || "",
-      title: candidate?.title || "",
-      body: candidate?.body || "",
-      bestChunk,
-      bestChunkPos,
-      score: blendedScore,
-      context: store.getContextForFile(r.file),
-      docid: docidMap.get(r.file) || "",
-      ...(explainData ? { explain: explainData } : {}),
-    };
-  }).sort((a, b) => b.score - a.score);
-
-  // Step 8: Dedup by file (safety net — prevents duplicate output)
-  const seenFiles = new Set<string>();
-  const finalResults = blended
-    .filter(r => {
-      if (seenFiles.has(r.file)) return false;
-      seenFiles.add(r.file);
-      return true;
-    })
-    .filter(r => r.score >= minScore)
-    .slice(0, limit);
-  const results = attachResultMetadata(store.db, finalResults);
-  signal?.throwIfAborted();
-  return results;
+  // Steps 6-8: Rerank (unless skipRerank), blend scores, dedup, filter, slice,
+  // and resolve context/metadata only for final winning documents.
+  return rerankAndFinalizeCandidates(
+    store,
+    query,
+    candidates,
+    docChunkMap,
+    docidMap,
+    rrfTraceByFile,
+    {
+      limit,
+      minScore,
+      candidateLimit,
+      explain,
+      intent,
+      skipRerank,
+      hooks,
+      signal,
+    },
+  );
 }
 
 export interface VectorSearchOptions {
@@ -7281,7 +7837,7 @@ export interface VectorSearchResult {
  *
  * Pipeline:
  * 1. expandQuery() → typed variants, filter to vec/hyde only (lex irrelevant here)
- * 2. searchVec() for original + vec/hyde variants (sequential — node-llama-cpp embed limitation)
+ * 2. Run searchVec() for original + vec/hyde variants (forwarding intent when provided)
  * 3. Dedup by filepath (keep max score)
  * 4. Sort by score descending, filter by minScore, slice to limit
  */
@@ -7305,12 +7861,12 @@ export async function vectorSearchQuery(
   const vecExpanded = allExpanded.filter(q => q.type !== 'lex');
   options?.hooks?.onExpand?.(query, vecExpanded, Date.now() - expandStart);
 
-  // Run original + vec/hyde expanded through vector, sequentially — concurrent embed() hangs
+  // Run vector search for original query + each vec/hyde expansion
   const embedModel = getLlm(store).embedModelName;
   const queryTexts = [query, ...vecExpanded.map(q => q.query)];
   const allResults = new Map<string, VectorSearchResult>();
   for (const q of queryTexts) {
-    const vecResults = await store.searchVec(q, embedModel, limit, collection, undefined, undefined, filter);
+    const vecResults = await store.searchVec(q, embedModel, limit, collection, undefined, undefined, filter, intent);
     for (const r of vecResults) {
       const existing = allResults.get(r.filepath);
       if (!existing || r.score > existing.score) {
@@ -7320,7 +7876,7 @@ export async function vectorSearchQuery(
           title: r.title,
           body: r.body || "",
           score: r.score,
-          context: store.getContextForFile(r.filepath),
+          context: r.context !== undefined ? r.context : store.getContextForFile(r.filepath),
           docid: r.docid,
           metadata: r.metadata,
         });
@@ -7348,9 +7904,9 @@ export interface StructuredSearchOptions {
   filter?: MetadataFilter;  // metadata filter applied to every retrieval call
   limit?: number;           // default 10
   minScore?: number;        // default 0
-  candidateLimit?: number;  // default RERANK_CANDIDATE_LIMIT
+  candidateLimit?: number;  // default: adaptive min(40, max(limit*2, 20)) when reranking; max(40, limit) when skipRerank
   explain?: boolean;        // include backend/RRF/rerank score traces
-  /** Domain intent hint for disambiguation — steers reranking and chunk selection */
+  /** Domain intent hint for disambiguation — steers embeddings, reranking, and chunk selection */
   intent?: string;
   /** Skip LLM reranking, use only RRF scores */
   skipRerank?: boolean;
@@ -7365,12 +7921,12 @@ export interface StructuredSearchOptions {
  * Skips the internal expandQuery() step — goes directly to:
  *
  * Pipeline:
- * 1. Route searches: lex→FTS, vec/hyde→vector (batch embed)
- * 2. RRF fusion across all result lists
- * 3. Chunk documents + keyword-best-chunk selection
- * 4. Rerank on chunks
- * 5. Position-aware score blending
- * 6. Dedup, filter, slice
+ * 1. Route searches: lex→FTS, vec/hyde→vector
+ * 2. Balanced RRF fusion across all result lists (primary lex & primary vec weighted 2x)
+ * 3. Chunk documents + vector-anchored, stopword-filtered passage selection
+ * 4. Rerank on focused, heading-contextualized passages
+ * 5. Monotonic RRF + reranker score blending
+ * 6. Dedup, filter, slice, and resolve context/metadata for final winners
  *
  * This is the recommended endpoint for capable LLMs — they can generate
  * better query variations than our small local model, especially for
@@ -7385,10 +7941,13 @@ export async function structuredSearch(
   signal?.throwIfAborted();
   const limit = options?.limit ?? 10;
   const minScore = options?.minScore ?? 0;
-  const candidateLimit = options?.candidateLimit ?? RERANK_CANDIDATE_LIMIT;
   const explain = options?.explain ?? false;
   const intent = options?.intent;
   const skipRerank = options?.skipRerank ?? false;
+  const candidateLimit = options?.candidateLimit
+    ?? (skipRerank
+      ? Math.max(RERANK_CANDIDATE_LIMIT, limit)
+      : Math.min(RERANK_CANDIDATE_LIMIT, Math.max(limit * 2, 20)));
   const hooks = options?.hooks;
 
   const collections = options?.collections;
@@ -7418,11 +7977,12 @@ export async function structuredSearch(
   const rankedLists: RankedResult[][] = [];
   const rankedListMeta: RankedListMeta[] = [];
   const docidMap = new Map<string, string>(); // filepath -> docid
+  const vecChunkPosByFile = new Map<string, { pos: number; score: number }>();
   const hasVectors = hasVectorIndex(store.db);
 
   // Each search yields ONE ranked list over the union of the named collections
   // (undefined = all). searchFTS/searchVec merge per-collection results by score,
-  // so the RRF weight below boosts the first search, not the first collection.
+  // so the RRF weight below boosts primary lex and primary vec equally.
 
   // Step 1: Run FTS for all lex searches (sync, instant)
   for (const search of searches) {
@@ -7453,7 +8013,7 @@ export async function structuredSearch(
       const llm = getLlm(store);
       const embedModel = llm.embedModelName;
       assertRemoteEmbeddingBoundary(store.db, embedModel, collections, filter);
-      const textsToEmbed = vecSearches.map(s => formatQueryForEmbedding(s.query, embedModel));
+      const textsToEmbed = vecSearches.map(s => formatQueryForEmbedding(s.query, embedModel, intent));
       hooks?.onEmbedStart?.(textsToEmbed.length);
       const embedStart = Date.now();
       signal?.throwIfAborted();
@@ -7465,22 +8025,27 @@ export async function structuredSearch(
       for (let i = 0; i < vecSearches.length; i++) {
         const embedding = embeddings[i]?.embedding;
         if (!embedding) continue;
-
+        const item = { search: vecSearches[i]!, embedding, origIndex: i };
         const vecResults = await store.searchVec(
-          vecSearches[i]!.query, embedModel, 20, collections,
-          undefined, embedding, filter
+          item.search.query, embedModel, 20, collections,
+          undefined, item.embedding, filter, intent
         );
         signal?.throwIfAborted();
         if (vecResults.length > 0) {
           for (const r of vecResults) docidMap.set(r.filepath, r.docid);
+          recordVecChunkPositions(
+            vecChunkPosByFile,
+            vecResults,
+            item.origIndex === 0 ? 1.15 : 1.0,
+          );
           rankedLists.push(vecResults.map(r => ({
             file: r.filepath, displayPath: r.displayPath,
             title: r.title, body: r.body || "", score: r.score,
           })));
           rankedListMeta.push({
             source: "vec",
-            queryType: vecSearches[i]!.type,
-            query: vecSearches[i]!.query,
+            queryType: item.search.type,
+            query: item.search.query,
           });
         }
       }
@@ -7489,8 +8054,9 @@ export async function structuredSearch(
 
   if (rankedLists.length === 0) return [];
 
-  // Step 3: RRF fusion — first list gets 2x weight (assume caller ordered by importance)
-  const weights = rankedLists.map((_, i) => i === 0 ? 2.0 : 1.0);
+  // Step 3: RRF fusion — primary lex and primary vec lists each get 2x weight;
+  // additional expansion lists stay at 1x.
+  const weights = getStructuredRrfWeights(rankedListMeta);
   const fused = reciprocalRankFusion(rankedLists, weights);
   const rrfTraceByFile = explain ? buildRrfTrace(rankedLists, weights, rankedListMeta) : null;
   const candidates = fused.slice(0, candidateLimit);
@@ -7500,168 +8066,42 @@ export async function structuredSearch(
   hooks?.onExpand?.("", [], 0); // Signal no expansion (pre-expanded)
   signal?.throwIfAborted();
 
-  // Step 4: Chunk documents, pick best chunk per doc for reranking
-  // Use first lex query as the "query" for keyword matching, or first vec if no lex
+  // Step 4: Chunk documents, pick best chunk per doc (anchored on vector match
+  // + stopword-filtered query/intent/expansion terms), and build focused rerank passages.
   const primaryQuery = searches.find(s => s.type === 'lex')?.query
     || searches.find(s => s.type === 'vec')?.query
     || searches[0]?.query || "";
-  const queryTerms = primaryQuery.toLowerCase().split(/\s+/).filter(t => t.length > 2);
-  const intentTerms = intent ? extractIntentTerms(intent) : [];
-  const docChunkMap = new Map<string, { chunks: { text: string; pos: number }[]; bestIdx: number }>();
-  const ssChunkStrategy = options?.chunkStrategy;
+  const expansionSubQueries = searches
+    .filter(s => (s.type === "lex" || s.type === "vec") && s.query !== primaryQuery)
+    .map(s => s.query);
+  const docChunkMap = await selectCandidateChunks(
+    candidates,
+    primaryQuery,
+    expansionSubQueries,
+    intent,
+    vecChunkPosByFile,
+    options?.chunkStrategy,
+    signal,
+  );
 
-  for (const cand of candidates) {
-    signal?.throwIfAborted();
-    const chunks = await chunkDocumentAsync(cand.body, undefined, undefined, undefined, cand.file, ssChunkStrategy);
-    signal?.throwIfAborted();
-    if (chunks.length === 0) continue;
-
-    // Pick chunk with most keyword overlap
-    // Intent terms contribute at INTENT_WEIGHT_CHUNK (0.5) relative to query terms (1.0)
-    let bestIdx = 0;
-    let bestScore = -1;
-    for (let i = 0; i < chunks.length; i++) {
-      const chunkLower = chunks[i]!.text.toLowerCase();
-      let score = queryTerms.reduce((acc, term) => acc + (chunkLower.includes(term) ? 1 : 0), 0);
-      for (const term of intentTerms) {
-        if (chunkLower.includes(term)) score += INTENT_WEIGHT_CHUNK;
-      }
-      if (score > bestScore) { bestScore = score; bestIdx = i; }
-    }
-
-    docChunkMap.set(cand.file, { chunks, bestIdx });
-  }
-
-  if (skipRerank) {
-    // Skip LLM reranking — return candidates scored by RRF only
-    const seenFiles = new Set<string>();
-    const rrfResults = candidates
-      .map((cand, i) => {
-        const chunkInfo = docChunkMap.get(cand.file);
-        const bestIdx = chunkInfo?.bestIdx ?? 0;
-        const bestChunk = chunkInfo?.chunks[bestIdx]?.text || cand.body || "";
-        const bestChunkPos = chunkInfo?.chunks[bestIdx]?.pos || 0;
-        const rrfRank = i + 1;
-        const rrfScore = 1 / rrfRank;
-        const trace = rrfTraceByFile?.get(cand.file);
-        const explainData: HybridQueryExplain | undefined = explain ? {
-          ftsScores: trace?.contributions.filter(c => c.source === "fts").map(c => c.backendScore) ?? [],
-          vectorScores: trace?.contributions.filter(c => c.source === "vec").map(c => c.backendScore) ?? [],
-          rrf: {
-            rank: rrfRank,
-            positionScore: rrfScore,
-            weight: 1.0,
-            baseScore: trace?.baseScore ?? 0,
-            topRankBonus: trace?.topRankBonus ?? 0,
-            totalScore: trace?.totalScore ?? 0,
-            contributions: trace?.contributions ?? [],
-          },
-          rerankScore: 0,
-          blendedScore: rrfScore,
-        } : undefined;
-
-        return {
-          file: cand.file,
-          displayPath: cand.displayPath,
-          title: cand.title,
-          body: cand.body,
-          bestChunk,
-          bestChunkPos,
-          score: rrfScore,
-          context: store.getContextForFile(cand.file),
-          docid: docidMap.get(cand.file) || "",
-          ...(explainData ? { explain: explainData } : {}),
-        };
-      })
-      .filter(r => {
-        if (seenFiles.has(r.file)) return false;
-        seenFiles.add(r.file);
-        return true;
-      })
-      .filter(r => r.score >= minScore)
-      .slice(0, limit);
-    const results = attachResultMetadata(store.db, rrfResults);
-    signal?.throwIfAborted();
-    return results;
-  }
-
-  // Step 5: Rerank chunks
-  const chunksToRerank: { file: string; text: string }[] = [];
-  for (const cand of candidates) {
-    const chunkInfo = docChunkMap.get(cand.file);
-    if (chunkInfo) {
-      chunksToRerank.push({ file: cand.file, text: chunkInfo.chunks[chunkInfo.bestIdx]!.text });
-    }
-  }
-
-  hooks?.onRerankStart?.(chunksToRerank.length);
-  const rerankStart2 = Date.now();
-  const reranked = await store.rerank(primaryQuery, chunksToRerank, undefined, intent, signal);
-  signal?.throwIfAborted();
-  hooks?.onRerankDone?.(Date.now() - rerankStart2);
-
-  // Step 6: Blend RRF position score with reranker score
-  const candidateMap = new Map(candidates.map(c => [c.file, {
-    displayPath: c.displayPath, title: c.title, body: c.body,
-  }]));
-  const rrfRankMap = new Map(candidates.map((c, i) => [c.file, i + 1]));
-
-  const blended = reranked.map(r => {
-    const rrfRank = rrfRankMap.get(r.file) || candidateLimit;
-    let rrfWeight: number;
-    if (rrfRank <= 3) rrfWeight = 0.75;
-    else if (rrfRank <= 10) rrfWeight = 0.60;
-    else rrfWeight = 0.40;
-    const rrfScore = 1 / rrfRank;
-    const blendedScore = rrfWeight * rrfScore + (1 - rrfWeight) * r.score;
-
-    const candidate = candidateMap.get(r.file);
-    const chunkInfo = docChunkMap.get(r.file);
-    const bestIdx = chunkInfo?.bestIdx ?? 0;
-    const bestChunk = chunkInfo?.chunks[bestIdx]?.text || candidate?.body || "";
-    const bestChunkPos = chunkInfo?.chunks[bestIdx]?.pos || 0;
-    const trace = rrfTraceByFile?.get(r.file);
-    const explainData: HybridQueryExplain | undefined = explain ? {
-      ftsScores: trace?.contributions.filter(c => c.source === "fts").map(c => c.backendScore) ?? [],
-      vectorScores: trace?.contributions.filter(c => c.source === "vec").map(c => c.backendScore) ?? [],
-      rrf: {
-        rank: rrfRank,
-        positionScore: rrfScore,
-        weight: rrfWeight,
-        baseScore: trace?.baseScore ?? 0,
-        topRankBonus: trace?.topRankBonus ?? 0,
-        totalScore: trace?.totalScore ?? 0,
-        contributions: trace?.contributions ?? [],
-      },
-      rerankScore: r.score,
-      blendedScore,
-    } : undefined;
-
-    return {
-      file: r.file,
-      displayPath: candidate?.displayPath || "",
-      title: candidate?.title || "",
-      body: candidate?.body || "",
-      bestChunk,
-      bestChunkPos,
-      score: blendedScore,
-      context: store.getContextForFile(r.file),
-      docid: docidMap.get(r.file) || "",
-      ...(explainData ? { explain: explainData } : {}),
-    };
-  }).sort((a, b) => b.score - a.score);
-
-  // Step 7: Dedup by file
-  const seenFiles = new Set<string>();
-  const finalResults = blended
-    .filter(r => {
-      if (seenFiles.has(r.file)) return false;
-      seenFiles.add(r.file);
-      return true;
-    })
-    .filter(r => r.score >= minScore)
-    .slice(0, limit);
-  const results = attachResultMetadata(store.db, finalResults);
-  signal?.throwIfAborted();
-  return results;
+  // Steps 5-7: Rerank (unless skipRerank), blend scores, dedup, filter, slice,
+  // and resolve context/metadata only for final winning documents.
+  return rerankAndFinalizeCandidates(
+    store,
+    primaryQuery,
+    candidates,
+    docChunkMap,
+    docidMap,
+    rrfTraceByFile,
+    {
+      limit,
+      minScore,
+      candidateLimit,
+      explain,
+      intent,
+      skipRerank,
+      hooks,
+      signal,
+    },
+  );
 }
