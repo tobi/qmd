@@ -5489,6 +5489,17 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
   }));
 
   if (scoredRows.length < limit && parsed.terms.length > 0) {
+    const tier1StrongSignal =
+      scoredRows.length > 0 &&
+      scoredRows[0]!.score >= STRONG_SIGNAL_MIN_SCORE &&
+      (scoredRows[0]!.score - (scoredRows.length > 1 ? scoredRows[1]!.score : 0)) >= STRONG_SIGNAL_MIN_GAP;
+    // When Tier 1 already satisfies hybridQuery's strong-signal shortcut, keep
+    // appended relaxed hits strictly below topScore - STRONG_SIGNAL_MIN_GAP so
+    // Tier 2/3 cannot flip hasStrongSignal from true to false.
+    const strongSignalGapCeiling = tier1StrongSignal
+      ? Math.max(0, scoredRows[0]!.score - STRONG_SIGNAL_MIN_GAP - 1e-6)
+      : Number.POSITIVE_INFINITY;
+
     const seen = new Set(scoredRows.map(item => item.row.filepath));
     const uniqueContentTerms: string[] = [];
     const seenTerms = new Set<string>();
@@ -5511,9 +5522,12 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
       if (contentAndQuery && contentAndQuery !== strictQuery) {
         const tier2Rows = stmt.all(contentAndQuery, ...tailParams) as RawFTSRow[];
         const prevMin = scoredRows.length > 0 ? scoredRows[scoredRows.length - 1]!.score : null;
-        // Scale strictly below Tier 1 and below STRONG_SIGNAL_MIN_SCORE (0.85)
-        // while preserving relative BM25 ordering within Tier 2.
-        const tier2Ceiling = prevMin !== null ? Math.min(0.84, prevMin * 0.95) : 0.84;
+        // Scale strictly below Tier 1, below STRONG_SIGNAL_MIN_SCORE (0.85), and
+        // preserving STRONG_SIGNAL_MIN_GAP when Tier 1 already holds a strong signal.
+        const tier2Ceiling = Math.min(
+          prevMin !== null ? Math.min(0.84, prevMin * 0.95) : 0.84,
+          strongSignalGapCeiling,
+        );
         for (const row of tier2Rows) {
           if (scoredRows.length >= limit) break;
           if (seen.has(row.filepath)) continue;
@@ -5537,9 +5551,12 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
       if (relaxedOrQuery && relaxedOrQuery !== strictQuery) {
         const tier3Rows = stmt.all(relaxedOrQuery, ...tailParams) as RawFTSRow[];
         const prevMin = scoredRows.length > 0 ? scoredRows[scoredRows.length - 1]!.score : null;
-        // Partial matches stay strictly below higher tiers and far below
-        // STRONG_SIGNAL_MIN_SCORE so they never short-circuit hybrid retrieval.
-        const tier3Ceiling = prevMin !== null ? Math.min(0.65, prevMin * 0.90) : 0.65;
+        // Partial matches stay strictly below higher tiers, far below
+        // STRONG_SIGNAL_MIN_SCORE, and preserve any Tier 1 strong-signal gap.
+        const tier3Ceiling = Math.min(
+          prevMin !== null ? Math.min(0.65, prevMin * 0.90) : 0.65,
+          strongSignalGapCeiling,
+        );
         for (const row of tier3Rows) {
           if (scoredRows.length >= limit) break;
           if (seen.has(row.filepath)) continue;

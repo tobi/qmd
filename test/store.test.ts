@@ -2190,6 +2190,44 @@ describe("FTS Search", () => {
 
     await cleanupTestDb(store);
   });
+
+  test("searchFTS preserves STRONG_SIGNAL_MIN_GAP when Tier 2 hits follow a single strong Tier 1 hit", async () => {
+    const store = await createTestStore();
+    const collectionName = "gap-test";
+    // Calibrate corpus and doc lengths so Tier 1 lands near 0.86-0.90 while
+    // Tier 2 has high raw BM25 (~0.94 normalized); without strongSignalGapCeiling,
+    // Tier 2 would score ~0.78 and collapse topScore - secondScore below 0.15.
+    for (let i = 0; i < 40; i++) {
+      await insertTestDocument(store.db, collectionName, {
+        name: `bg-${i}`,
+        title: `Background Note ${i}`,
+        body: `Unrelated filler document number ${i} about gardening and cooking.`,
+        displayPath: `bg/bg-${i}.md`,
+      });
+    }
+    await insertTestDocument(store.db, collectionName, {
+      name: "exact-strong",
+      title: "Setup Guide",
+      body: `Guide on how to configure zebraquartz replication cleanly. ${"unrelated appendix paragraph text ".repeat(10)}`,
+      displayPath: "docs/exact-strong.md",
+    });
+    await insertTestDocument(store.db, collectionName, {
+      name: "tier2-relaxed",
+      title: "Configure Zebraquartz Replication",
+      body: "Configure zebraquartz replication. Configure zebraquartz replication.",
+      displayPath: "docs/tier2-relaxed.md",
+    });
+
+    const results = store.searchFTS("how to configure zebraquartz replication", 10);
+    expect(results.length).toBeGreaterThanOrEqual(2);
+    expect(results[0]!.displayPath).toBe(`${collectionName}/docs/exact-strong.md`);
+    expect(results[1]!.displayPath).toBe(`${collectionName}/docs/tier2-relaxed.md`);
+    expect(results[0]!.score).toBeGreaterThanOrEqual(STRONG_SIGNAL_MIN_SCORE);
+    expect(results[0]!.score).toBeLessThan(0.92);
+    expect(results[0]!.score - results[1]!.score).toBeGreaterThanOrEqual(STRONG_SIGNAL_MIN_GAP);
+
+    await cleanupTestDb(store);
+  });
 });
 
 // =============================================================================
