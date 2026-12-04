@@ -7348,12 +7348,36 @@ function isDefaultSearchVec(fn: Store["searchVec"]): boolean {
   return (fn as TaggedSearchVec)[DEFAULT_SEARCH_VEC_TAG] === true;
 }
 
+const MAX_QUERY_EMBED_BATCH_SIZE = 64;
+
+/**
+ * Embed query texts in order while staying within RemoteEmbedder.embedBatch's
+ * 64-input per-request limit (src/remote-embed.ts).
+ */
+async function embedQueryTextsBounded(
+  llm: Pick<LlamaCpp, "embedBatch">,
+  texts: readonly string[],
+): Promise<Awaited<ReturnType<LlamaCpp["embedBatch"]>>> {
+  if (texts.length <= MAX_QUERY_EMBED_BATCH_SIZE) {
+    return llm.embedBatch([...texts]);
+  }
+  const results: Awaited<ReturnType<LlamaCpp["embedBatch"]>> = new Array(texts.length).fill(null);
+  for (let start = 0; start < texts.length; start += MAX_QUERY_EMBED_BATCH_SIZE) {
+    const chunk = texts.slice(start, start + MAX_QUERY_EMBED_BATCH_SIZE);
+    const batch = await llm.embedBatch(chunk);
+    for (let i = 0; i < chunk.length; i++) {
+      results[start + i] = batch[i] ?? null;
+    }
+  }
+  return results;
+}
+
 /**
  * Vector-only semantic search with query expansion.
  *
  * Pipeline:
  * 1. expandQuery() → typed variants, filter to vec/hyde only (lex irrelevant here)
- * 2. Batch-embed original + vec/hyde variants via embedBatch() when using default searchVec, then run searchVec()
+ * 2. Batch-embed original + vec/hyde variants via embedBatch() (chunked <=64) when using default searchVec, then run searchVec()
  * 3. Dedup by filepath (keep max score)
  * 4. Sort by score descending, filter by minScore, slice to limit
  */
@@ -7378,7 +7402,7 @@ export async function vectorSearchQuery(
   options?.hooks?.onExpand?.(query, vecExpanded, Date.now() - expandStart);
 
   // Batch embed original + vec/hyde variants when multiple queries and embedBatch is available,
-  // then run vector lookups with precomputed embeddings.
+  // splitting into <=64-input chunks to respect RemoteEmbedder's batch limit.
   const llm = getLlm(store);
   const embedModel = llm.embedModelName;
   const queryTexts = [query, ...vecExpanded.map(q => q.query)];
@@ -7386,7 +7410,7 @@ export async function vectorSearchQuery(
   if (queryTexts.length > 1 && isDefaultSearchVec(store.searchVec) && typeof llm.embedBatch === "function") {
     assertRemoteEmbeddingBoundary(store.db, embedModel, collection, filter);
     const textsToEmbed = queryTexts.map(q => formatQueryForEmbedding(q, embedModel));
-    const embedded = await llm.embedBatch(textsToEmbed);
+    const embedded = await embedQueryTextsBounded(llm, textsToEmbed);
     precomputedEmbeddings = embedded.map(e => e?.embedding);
   }
   const allResults = new Map<string, VectorSearchResult>();

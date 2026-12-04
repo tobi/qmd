@@ -3081,6 +3081,55 @@ describe("Reciprocal Rank Fusion", () => {
     }
   });
 
+  test("vectorSearchQuery chunks embedBatch calls to <=64 inputs and preserves embedding order", async () => {
+    const store = await createTestStore();
+    try {
+      const now = new Date().toISOString();
+      store.ensureVecTable(4);
+      insertContent(store.db, "h-first", "target document for primary query in chunk 1", now);
+      insertDocument(store.db, "docs", "first.md", "First", "h-first", now, now);
+      store.insertEmbedding("h-first", 0, 0, new Float32Array([0, 0, 1, 0]), "local-test-embed", now);
+
+      insertContent(store.db, "h-last", "target document for 70th variant in chunk 2", now);
+      insertDocument(store.db, "docs", "last.md", "Last", "h-last", now, now);
+      store.insertEmbedding("h-last", 0, 0, new Float32Array([0, 1, 0, 0]), "local-test-embed", now);
+
+      const variants = Array.from({ length: 70 }, (_, i) => ({
+        type: "vec" as const,
+        query: `variant_${i}`,
+      }));
+      store.expandQuery = vi.fn(async () => variants);
+
+      const batchSizes: number[] = [];
+      Object.assign(store, {
+        llm: {
+          embedModelName: "local-test-embed",
+          embedBatch: vi.fn(async (texts: string[]) => {
+            if (texts.length > 64) {
+              throw new Error("Invalid remote embedding inputs (max 64 inputs, 64 KiB each)");
+            }
+            batchSizes.push(texts.length);
+            return texts.map((text) => ({
+              embedding: text.includes("primary query")
+                ? [0, 0, 1, 0]
+                : text.includes("variant_69")
+                  ? [0, 1, 0, 0]
+                  : [1, 0, 0, 0],
+              model: "local-test-embed",
+            }));
+          }),
+        },
+      });
+
+      const results = await vectorSearchQuery(store, "primary query", { limit: 5 });
+      expect(batchSizes).toEqual([64, 7]);
+      expect(results.map(r => r.file)).toContain("qmd://docs/first.md");
+      expect(results.map(r => r.file)).toContain("qmd://docs/last.md");
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
   test("RRF adds top-rank bonus", () => {
     // doc1 is #1 in list1, doc2 is #2 in list1
     const list1 = [makeResult("doc1", 0.9), makeResult("doc2", 0.8)];
