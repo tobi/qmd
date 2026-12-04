@@ -2973,6 +2973,33 @@ describe("Reciprocal Rank Fusion", () => {
       .toBeLessThan(fixedOrder.findIndex(r => r.file === "lex-expansion-only.md"));
   });
 
+  test("searchVec with precomputedEmbedding rejects when session.signal is already aborted on SQLite fallback path", async () => {
+    const store = await createTestStore();
+    try {
+      store.ensureVecTable(4);
+      const now = new Date().toISOString();
+      insertContent(store.db, "h-abort", "content", now);
+      insertDocument(store.db, "docs", "a.md", "A", "h-abort", now, now);
+      store.insertEmbedding("h-abort", 0, 0, new Float32Array([1, 0, 0, 0]), "local-embed", now);
+
+      const controller = new AbortController();
+      controller.abort(new DOMException("aborted", "AbortError"));
+      const abortedSession = {
+        embed: async () => null,
+        embedBatch: async () => [],
+        expandQuery: async () => [],
+        rerank: async () => ({ results: [], model: "" }),
+        isValid: false,
+        signal: controller.signal,
+      };
+      await expect(
+        searchVec(store.db, "q", "local-embed", 5, undefined, abortedSession, [1, 0, 0, 0]),
+      ).rejects.toThrow("aborted");
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
   test("RRF adds top-rank bonus", () => {
     // doc1 is #1 in list1, doc2 is #2 in list1
     const list1 = [makeResult("doc1", 0.9), makeResult("doc2", 0.8)];
