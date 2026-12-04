@@ -23,6 +23,7 @@ type NodeLlamaCppModule = {
   ) => Promise<string>;
   LlamaChatSession: new (options: { contextSequence: unknown }) => {
     prompt: (prompt: string, options?: Record<string, unknown>) => Promise<string>;
+    dispose?: (options?: { disposeSequence?: boolean }) => void;
   };
   LlamaLogLevel: { error: unknown };
 };
@@ -1056,6 +1057,10 @@ export class LlamaCpp implements LLM {
   private embedModelPath: string | null = null;
   private embedContexts: LlamaEmbeddingContext[] = [];
   private generateModel: LlamaModel | null = null;
+  private expandContext: Awaited<ReturnType<LlamaModel["createContext"]>> | null = null;
+  private expandSequence: ReturnType<Awaited<ReturnType<LlamaModel["createContext"]>>["getSequence"]> | null = null;
+  private expandGrammar: Awaited<ReturnType<Llama["createGrammar"]>> | null = null;
+  private expandChain: Promise<void> = Promise.resolve();
   private rerankModel: LlamaModel | null = null;
   private rerankContexts: Awaited<ReturnType<LlamaModel["createRankingContext"]>>[] = [];
 
@@ -1189,7 +1194,7 @@ export class LlamaCpp implements LLM {
    * Check if any contexts are currently loaded (and therefore worth unloading on inactivity).
    */
   private hasLoadedContexts(): boolean {
-    return !!(this.embedContexts.length > 0 || this.rerankContexts.length > 0);
+    return !!(this.embedContexts.length > 0 || this.rerankContexts.length > 0 || this.expandContext !== null);
   }
 
   /**
@@ -1232,12 +1237,21 @@ export class LlamaCpp implements LLM {
   private drainContextPools(): {
     embed: LlamaEmbeddingContext[];
     rerank: Awaited<ReturnType<LlamaModel["createRankingContext"]>>[];
+    expand: {
+      context: Awaited<ReturnType<LlamaModel["createContext"]>>;
+      sequence: ReturnType<Awaited<ReturnType<LlamaModel["createContext"]>>["getSequence"]> | null;
+    } | null;
   } {
     const embed = this.embedContexts;
     const rerank = this.rerankContexts;
+    const expand = this.expandContext
+      ? { context: this.expandContext, sequence: this.expandSequence }
+      : null;
     this.embedContexts = [];
     this.rerankContexts = [];
-    return { embed, rerank };
+    this.expandContext = null;
+    this.expandSequence = null;
+    return { embed, rerank, expand };
   }
 
   /**
@@ -1250,13 +1264,16 @@ export class LlamaCpp implements LLM {
    * overlap its context's disposal. This matches the pre-existing idle path.
    */
   private async disposeIdleResources(): Promise<void> {
-    const { embed, rerank } = this.drainContextPools();
+    const { embed, rerank, expand } = this.drainContextPools();
 
     for (const ctx of embed) {
       await ctx.dispose();
     }
     for (const ctx of rerank) {
       await ctx.dispose();
+    }
+    if (expand) {
+      await disposeSequenceThenContext(expand.sequence ?? undefined, expand.context);
     }
 
     // Optionally dispose models too (opt-in)
@@ -1501,9 +1518,13 @@ export class LlamaCpp implements LLM {
     }
 
     // CPU: split cores across contexts. At least 4 threads per context.
+    // Very large models (>2 GB per context estimate, e.g. 8B embedding models)
+    // are DDR bandwidth bound on CPU, so capping at 2 contexts doubles per-query
+    // thread count and halves cold-start/RAM overhead without hurting batching.
     const cores = llama.cpuMathCores || 4;
     const maxContexts = Math.floor(cores / 4);
-    const computed = Math.max(1, Math.min(4, maxContexts));
+    const cap = perContextMB > 2000 ? 2 : 4;
+    const computed = Math.max(1, Math.min(cap, maxContexts));
     return resolveSafeParallelism({ gpu: false, computed });
   }
 
@@ -1585,7 +1606,9 @@ export class LlamaCpp implements LLM {
   }
 
   /**
-   * Load generation model (lazy) - context is created fresh per call
+   * Load generation model (lazy). `expandQuery()` pools one serialized context
+   * and resets its sequence history between calls; `generate()` creates a fresh
+   * per-call context.
    */
   private async ensureGenerateModel(): Promise<LlamaModel> {
     if (!this.generateModel) {
@@ -1681,13 +1704,21 @@ export class LlamaCpp implements LLM {
     this.rerankContextsCreatePromise = (async () => {
       this.touchActivity();
       const model = await this.ensureRerankModel();
-      const n = Math.min(await this.computeParallelism(1000), 4);
-      const threads = await this.threadsPerContext(n);
+      const isGpu = Boolean(this.llama?.gpu) && !this.isCpuOffloadForced();
+      // On GPU backends (Vulkan/CUDA/Metal), concurrent ranking contexts contend
+      // on the single device queue and waste VRAM, while one context with
+      // batchSize<=1024 evaluates ~350-500 token rerank prompts in a single
+      // prefill pass (~28% faster on RTX 5090 Vulkan than 4x512 contexts).
+      // On CPU (including forced CPU over a packaged GPU binding), keep multiple
+      // contexts with default batchSize=512 and leave `threads` unset so
+      // ThreadsSplitter shares cores dynamically.
+      const n = isGpu ? 1 : Math.min(await this.computeParallelism(1000), 4);
+      const gpuBatchSize = Math.min(1024, LlamaCpp.RERANK_CONTEXT_SIZE);
       for (let i = 0; i < n; i++) {
         try {
           this.rerankContexts.push(await model.createRankingContext({
             contextSize: LlamaCpp.RERANK_CONTEXT_SIZE,
-            ...(threads > 0 ? { threads } : {}),
+            ...(isGpu ? { batchSize: gpuBatchSize } : {}),
           }));
         } catch (error) {
           if (this.rerankContexts.length === 0) {
@@ -1991,7 +2022,7 @@ export class LlamaCpp implements LLM {
     this.touchActivity();
 
     const llama = await this.ensureLlama();
-    await this.ensureGenerateModel();
+    const generateModel = await this.ensureGenerateModel();
 
     const includeLexical = options.includeLexical ?? true;
     const context = options.context;
@@ -2003,35 +2034,66 @@ export class LlamaCpp implements LLM {
     // keyword-based chunk/snippet selection.
     const prompt = `/no_think Expand this search query: ${query}`;
 
-    // Set up inside the try so any failure (grammar creation, context
-    // allocation/VRAM, session prompt) falls back to the original query
-    // instead of propagating and failing the caller's operation.
-    let genContext: Awaited<ReturnType<LlamaModel["createContext"]>> | undefined;
-    let sequence: { dispose: () => void | Promise<void> } | undefined;
-    try {
-      const grammar = await llama.createGrammar({
-        grammar: `
-        root ::= line+
-        line ::= type ": " content "\\n"
-        type ::= "lex" | "vec" | "hyde"
-        content ::= [^\\n]+
-      `
-      });
+    // Serialize reuse of the pooled expansion context so overlapping calls
+    // never share a sequence concurrently while avoiding per-query context and
+    // grammar allocation overhead.
+    const previous = this.expandChain;
+    let releaseExpand!: () => void;
+    this.expandChain = new Promise<void>((resolve) => {
+      releaseExpand = resolve;
+    });
+    await previous;
 
-      // Create a bounded context for expansion to prevent large default VRAM allocations.
-      genContext = await this.generateModel!.createContext({
-        contextSize: this.expandContextSize,
-      });
-      sequence = genContext.getSequence();
+    let session: { dispose?: (options?: { disposeSequence?: boolean }) => void } | undefined;
+    try {
+      if (!this.expandGrammar) {
+        this.expandGrammar = await llama.createGrammar({
+          // Cap at 6 expansion lines so sampling loops cannot emit 15+ noisy
+          // lines and blow up downstream embed/vector latency.
+          grammar: `
+          root ::= line line? line? line? line? line?
+          line ::= type ": " content "\\n"
+          type ::= "lex" | "vec" | "hyde"
+          content ::= [^\\n]+
+        `
+        });
+      }
+
+      if (!this.expandContext || !this.expandSequence || this.expandSequence.disposed) {
+        if (this.expandContext) {
+          const staleCtx = this.expandContext;
+          const staleSeq = this.expandSequence;
+          this.expandContext = null;
+          this.expandSequence = null;
+          try {
+            await disposeSequenceThenContext(staleSeq ?? undefined, staleCtx);
+          } catch { /* ignore stale context disposal error before recreation */ }
+        }
+        this.expandContext = await generateModel.createContext({
+          contextSize: this.expandContextSize,
+        });
+        this.expandSequence = this.expandContext.getSequence();
+      } else if (this.expandSequence.nextTokenIndex > 0) {
+        if (typeof this.expandSequence.clearHistory === "function") {
+          await this.expandSequence.clearHistory();
+        } else {
+          await this.expandSequence.eraseContextTokenRanges([{
+            start: 0,
+            end: this.expandSequence.nextTokenIndex,
+          }]);
+        }
+      }
+
       const { LlamaChatSession } = await loadNodeLlamaCpp();
-      const session = new LlamaChatSession({ contextSequence: sequence });
+      const chatSession = new LlamaChatSession({ contextSequence: this.expandSequence });
+      session = chatSession;
 
       // Qwen3 recommended settings for non-thinking mode:
       // temp=0.7, topP=0.8, topK=20, presence_penalty for repetition
       // DO NOT use greedy decoding (temp=0) - causes infinite loops
-      const result = await session.prompt(prompt, {
-        grammar,
-        maxTokens: 600,
+      const result = await chatSession.prompt(prompt, {
+        grammar: this.expandGrammar,
+        maxTokens: 220,
         temperature: 0.7,
         topK: 20,
         topP: 0.8,
@@ -2040,6 +2102,7 @@ export class LlamaCpp implements LLM {
           presencePenalty: 0.5,
         },
       });
+      this.touchActivity();
 
       const lines = result.trim().split("\n");
       const queryLower = query.toLowerCase();
@@ -2073,12 +2136,25 @@ export class LlamaCpp implements LLM {
       return includeLexical ? fallback : fallback.filter(q => q.type !== 'lex');
     } catch (error) {
       console.error("Structured query expansion failed:", error);
+      // Reset the pooled context after a failure so a broken sequence is never reused.
+      if (this.expandContext) {
+        const brokenCtx = this.expandContext;
+        const brokenSeq = this.expandSequence;
+        this.expandContext = null;
+        this.expandSequence = null;
+        try {
+          await disposeSequenceThenContext(brokenSeq ?? undefined, brokenCtx);
+        } catch { /* ignore cleanup error on failure path */ }
+      }
       // Fallback to original query
       const fallback: Queryable[] = [{ type: 'vec', text: query }];
       if (includeLexical) fallback.unshift({ type: 'lex', text: query });
       return fallback;
     } finally {
-      if (genContext) await disposeSequenceThenContext(sequence, genContext);
+      try {
+        session?.dispose?.({ disposeSequence: false });
+      } catch { /* ignore session disposal error */ }
+      releaseExpand();
     }
   }
 
@@ -2126,19 +2202,20 @@ export class LlamaCpp implements LLM {
     // Budget = contextSize - template overhead - query tokens
     const queryTokens = model.tokenize(query).length;
     const maxDocTokens = LlamaCpp.RERANK_CONTEXT_SIZE - LlamaCpp.RERANK_TEMPLATE_OVERHEAD - queryTokens;
-    const truncationCache = new Map<string, string>();
+    const truncationCache = new Map<string, { text: string; tokenCount: number }>();
 
     const truncatedDocs = documents.map((doc) => {
       const cached = truncationCache.get(doc.text);
       if (cached !== undefined) {
-        return cached === doc.text ? doc : { ...doc, text: cached };
+        return cached.text === doc.text ? doc : { ...doc, text: cached.text };
       }
 
       const tokens = model.tokenize(doc.text);
+      const tokenCount = Math.min(tokens.length, maxDocTokens);
       const truncatedText = tokens.length <= maxDocTokens
         ? doc.text
         : model.detokenize(tokens.slice(0, maxDocTokens));
-      truncationCache.set(doc.text, truncatedText);
+      truncationCache.set(doc.text, { text: truncatedText, tokenCount });
 
       if (truncatedText === doc.text) return doc;
       return { ...doc, text: truncatedText };
@@ -2148,12 +2225,14 @@ export class LlamaCpp implements LLM {
     // This avoids redundant work for repeated chunks and fixes collisions where
     // multiple docs map to the same chunk text.
     const textToDocs = new Map<string, { file: string; index: number }[]>();
+    const textTokenCounts = new Map<string, number>();
     truncatedDocs.forEach((doc, index) => {
       const existing = textToDocs.get(doc.text);
       if (existing) {
         existing.push({ file: doc.file, index });
       } else {
         textToDocs.set(doc.text, [{ file: doc.file, index }]);
+        textTokenCounts.set(doc.text, truncationCache.get(documents[index]!.text)?.tokenCount ?? doc.text.length);
       }
     });
 
@@ -2162,7 +2241,7 @@ export class LlamaCpp implements LLM {
 
     // Split documents across contexts for parallel evaluation.
     // Each context has its own sequence with a lock, so parallelism comes
-    // from multiple contexts evaluating different chunks simultaneously.
+    // from multiple contexts evaluating different buckets simultaneously.
     const activeContextCount = Math.max(
       1,
       Math.min(
@@ -2171,17 +2250,44 @@ export class LlamaCpp implements LLM {
       )
     );
     const activeContexts = contexts.slice(0, activeContextCount);
-    const chunkSize = Math.ceil(texts.length / activeContexts.length);
-    const chunks = Array.from({ length: activeContexts.length }, (_, i) =>
-      texts.slice(i * chunkSize, (i + 1) * chunkSize)
-    ).filter(chunk => chunk.length > 0);
 
-    const allScores = await Promise.all(
-      chunks.map((chunk, i) => activeContexts[i]!.rankAll(query, chunk))
-    );
+    const flatScores = new Array<number>(texts.length);
+    if (activeContexts.length === 1) {
+      const scores = await activeContexts[0]!.rankAll(query, texts);
+      for (let i = 0; i < texts.length; i++) flatScores[i] = scores[i]!;
+    } else {
+      // Longest-Processing-Time-First (LPT) bin packing by token length balances
+      // total attention cost across ranking contexts so long chunks do not clump
+      // in one slice and stall the rest of the pool.
+      const order = texts.map((_, i) => i).sort(
+        (a, b) => (textTokenCounts.get(texts[b]!) ?? 0) - (textTokenCounts.get(texts[a]!) ?? 0)
+      );
+      const bucketIndices: number[][] = Array.from({ length: activeContexts.length }, () => []);
+      const bucketLoads = new Float64Array(activeContexts.length);
+      for (const idx of order) {
+        let minBucket = 0;
+        for (let b = 1; b < activeContexts.length; b++) {
+          if (bucketLoads[b]! < bucketLoads[minBucket]!) minBucket = b;
+        }
+        bucketIndices[minBucket]!.push(idx);
+        bucketLoads[minBucket] = bucketLoads[minBucket]! + (textTokenCounts.get(texts[idx]!) ?? 1);
+      }
 
-    // Reassemble scores in original order and sort
-    const flatScores = allScores.flat();
+      const nonEmpty = bucketIndices
+        .map((indices, i) => ({ indices, ctx: activeContexts[i]! }))
+        .filter(b => b.indices.length > 0);
+      const bucketScores = await Promise.all(
+        nonEmpty.map(b => b.ctx.rankAll(query, b.indices.map(idx => texts[idx]!)))
+      );
+      for (let b = 0; b < nonEmpty.length; b++) {
+        const indices = nonEmpty[b]!.indices;
+        const scores = bucketScores[b]!;
+        for (let j = 0; j < indices.length; j++) {
+          flatScores[indices[j]!] = scores[j]!;
+        }
+      }
+    }
+
     const ranked = texts
       .map((text, i) => ({ document: text, score: flatScores[i]! }))
       .sort((a, b) => b.score - a.score);
@@ -2304,13 +2410,17 @@ export class LlamaCpp implements LLM {
     // Relying only on llama.dispose() leaves Metal resource sets alive until process
     // finalization on Apple Silicon, where ggml_metal_device_free can abort after
     // otherwise-successful CLI output (#368).
-    const { embed, rerank } = this.drainContextPools();
+    const { embed, rerank, expand } = this.drainContextPools();
     for (const ctx of embed) {
       await disposeWithTimeout("embedding context", () => ctx.dispose());
     }
     for (const ctx of rerank) {
       await disposeWithTimeout("rerank context", () => ctx.dispose());
     }
+    if (expand) {
+      await disposeWithTimeout("expand context", () => disposeSequenceThenContext(expand.sequence ?? undefined, expand.context));
+    }
+    this.expandGrammar = null;
 
     if (this.embedModel) {
       await disposeWithTimeout("embedding model", () => this.embedModel!.dispose());
