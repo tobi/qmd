@@ -6973,16 +6973,30 @@ const VEC_ANCHOR_BONUS_CHUNK = 1.5;
 const RRF_BLEND_WEIGHT = 0.25;
 
 /**
+ * Normalize one whitespace-delimited query token for chunk/passage matching:
+ * strip outer clause punctuation while keeping meaningful symbolic identifier
+ * characters such as trailing `+`/`#` (`C++`, `C#`, `F#`, `g++`) and leading
+ * `.` before an alphanumeric (`.NET`, `.env`).
+ */
+function normalizeChunkTerm(raw: string): string {
+  let token = raw.replace(/^[^\p{L}\p{N}.]+|[^\p{L}\p{N}+#]+$/gu, "");
+  while (token.startsWith(".") && !/^\.[\p{L}\p{N}]/u.test(token)) {
+    token = token.replace(/^\.+/u, "").replace(/^[^\p{L}\p{N}.]+/u, "");
+  }
+  return /[\p{L}\p{N}]/u.test(token) ? token : "";
+}
+
+/**
  * Extract normalized lowercase content terms for chunk and passage selection.
- * Strips surrounding punctuation and English stopwords while preserving 2-char
- * domain acronyms (AI, ML, CI, CD, DB). Falls back to all non-empty tokens when
- * a query consists solely of stopwords.
+ * Preserves 2-char acronyms (AI, ML, CI, CD, DB) and symbolic identifiers
+ * (C++, C#, F#, .NET, .env) while stripping English stopwords. Falls back to
+ * all non-empty tokens when a query consists solely of stopwords.
  */
 function extractChunkSearchTerms(query: string): string[] {
   const rawTokens = query
     .toLowerCase()
     .split(/\s+/)
-    .map(t => t.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ""))
+    .map(normalizeChunkTerm)
     .filter(t => t.length > 0);
   const content: string[] = [];
   const seen = new Set<string>();
@@ -7019,6 +7033,112 @@ function findNearestMarkdownHeading(body: string, offset: number): string | null
   return heading;
 }
 
+const MAX_LONG_LINE_OCCURRENCES_PER_TERM = 256;
+const CHUNK_WEIGHT_SCALE = 100;
+const PRIMARY_WEIGHT_UNITS = CHUNK_WEIGHT_SCALE;
+const INTENT_WEIGHT_UNITS = Math.round(INTENT_WEIGHT_CHUNK * CHUNK_WEIGHT_SCALE);
+const EXPANSION_WEIGHT_UNITS = Math.round(EXPANSION_WEIGHT_CHUNK * CHUNK_WEIGHT_SCALE);
+
+function buildTermWeightUnits(
+  primaryTerms: readonly string[],
+  intentTerms: readonly string[],
+  expansionTerms: readonly string[],
+): Map<string, number> {
+  const weights = new Map<string, number>();
+  for (const t of primaryTerms) if (t) weights.set(t, PRIMARY_WEIGHT_UNITS);
+  for (const t of intentTerms) {
+    if (t && (weights.get(t) ?? 0) < INTENT_WEIGHT_UNITS) weights.set(t, INTENT_WEIGHT_UNITS);
+  }
+  for (const t of expansionTerms) {
+    if (t && (weights.get(t) ?? 0) < EXPANSION_WEIGHT_UNITS) weights.set(t, EXPANSION_WEIGHT_UNITS);
+  }
+  return weights;
+}
+
+/**
+ * Find the highest-scoring local term cluster that fits inside `maxWindowChars`
+ * within a single long unwrapped line, using exact integer weight units (no
+ * binary64 drift) and a monotonic max-end deque (preserving enclosing spans
+ * when shorter terms nest inside longer ones).
+ */
+function findBestLineWindowMatch(
+  lineLower: string,
+  termWeightUnits: ReadonlyMap<string, number>,
+  maxWindowChars: number,
+): { scoreUnits: number; clusterStart: number; clusterEnd: number } {
+  if (termWeightUnits.size === 0) return { scoreUnits: 0, clusterStart: 0, clusterEnd: 0 };
+
+  const terms = Array.from(termWeightUnits.entries());
+  const occurrences: { start: number; end: number; termIdx: number; weightUnits: number }[] = [];
+  for (let termIdx = 0; termIdx < terms.length; termIdx++) {
+    const [term, weightUnits] = terms[termIdx]!;
+    let from = 0;
+    let count = 0;
+    while (count < MAX_LONG_LINE_OCCURRENCES_PER_TERM) {
+      const idx = lineLower.indexOf(term, from);
+      if (idx === -1) break;
+      occurrences.push({ start: idx, end: idx + term.length, termIdx, weightUnits });
+      from = idx + Math.max(1, term.length);
+      count++;
+    }
+  }
+  if (occurrences.length === 0) return { scoreUnits: 0, clusterStart: 0, clusterEnd: 0 };
+
+  occurrences.sort((a, b) => a.start - b.start || a.end - b.end);
+  const counts = new Int32Array(terms.length);
+  // Monotonic decreasing deque of occurrence indices by `.end` so
+  // occurrences[endDeque[dqHead]].end === max_{i in [left..right]} occurrences[i].end.
+  const endDeque: number[] = [];
+  let dqHead = 0;
+  let left = 0;
+  let distinctWeightUnits = 0;
+  let bestScoreUnits = 0;
+  let bestSpan = Number.POSITIVE_INFINITY;
+  let bestStart = 0;
+  let bestEnd = 0;
+
+  for (let right = 0; right < occurrences.length; right++) {
+    const rightOcc = occurrences[right]!;
+    if (counts[rightOcc.termIdx] === 0) distinctWeightUnits += rightOcc.weightUnits;
+    counts[rightOcc.termIdx]!++;
+    while (endDeque.length > dqHead && occurrences[endDeque[endDeque.length - 1]!]!.end <= rightOcc.end) {
+      endDeque.pop();
+    }
+    endDeque.push(right);
+
+    while (left < right) {
+      while (dqHead < endDeque.length && endDeque[dqHead]! < left) dqHead++;
+      const curEnd = occurrences[endDeque[dqHead]!]!.end;
+      if (curEnd - occurrences[left]!.start <= maxWindowChars) break;
+      const leftOcc = occurrences[left]!;
+      counts[leftOcc.termIdx]!--;
+      if (counts[leftOcc.termIdx] === 0) distinctWeightUnits -= leftOcc.weightUnits;
+      left++;
+    }
+    // Tighten left past redundant duplicate occurrences of the same term so the
+    // cluster span stays compact around the true co-occurrence site.
+    while (left < right && counts[occurrences[left]!.termIdx]! > 1) {
+      counts[occurrences[left]!.termIdx]!--;
+      left++;
+    }
+    while (dqHead < endDeque.length && endDeque[dqHead]! < left) dqHead++;
+
+    const start = occurrences[left]!.start;
+    const end = occurrences[endDeque[dqHead]!]!.end;
+    const span = end - start;
+    if (
+      distinctWeightUnits > bestScoreUnits ||
+      (distinctWeightUnits === bestScoreUnits && span < bestSpan)
+    ) {
+      bestScoreUnits = distinctWeightUnits;
+      bestSpan = span;
+      bestStart = start;
+      bestEnd = end;
+    }
+  }
+  return { scoreUnits: bestScoreUnits, clusterStart: bestStart, clusterEnd: bestEnd };
+}
+
 /**
  * Build a focused, context-bearing passage for cross-encoder reranking.
  *
@@ -7043,66 +7163,86 @@ function buildRerankPassage(
   if (chunk.text.length > MAX_RERANK_PASSAGE_CHARS) {
     const lines = chunk.text.split("\n");
     const lineStarts: number[] = new Array<number>(lines.length);
+    const maxLongLineWindow = MAX_RERANK_PASSAGE_CHARS - 120;
+    const termWeightUnits = buildTermWeightUnits(primaryTerms, intentTerms, expansionTerms);
     let cursor = 0;
     let bestLineIdx = -1;
-    let bestLineScore = 0;
-    let bestLineMatchCol = 0;
+    let bestLineScoreUnits = 0;
+    let bestLineClusterStart = 0;
+    let bestLineClusterEnd = 0;
 
     for (let i = 0; i < lines.length; i++) {
       lineStarts[i] = cursor;
       const line = lines[i]!;
       cursor += line.length + 1;
       const lineLower = line.toLowerCase();
-      let score = 0;
+      if (lineLower.length > maxLongLineWindow) {
+        const local = findBestLineWindowMatch(
+          lineLower,
+          termWeightUnits,
+          maxLongLineWindow,
+        );
+        if (local.scoreUnits > bestLineScoreUnits) {
+          bestLineScoreUnits = local.scoreUnits;
+          bestLineIdx = i;
+          bestLineClusterStart = local.clusterStart;
+          bestLineClusterEnd = local.clusterEnd;
+        }
+        continue;
+      }
+
+      let scoreUnits = 0;
       let earliestPrimaryCol = Number.POSITIVE_INFINITY;
       let earliestAnyCol = Number.POSITIVE_INFINITY;
-      for (const term of primaryTerms) {
+      for (const [term, weightUnits] of termWeightUnits) {
         const idx = lineLower.indexOf(term);
         if (idx !== -1) {
-          score += 1.0;
-          if (idx < earliestPrimaryCol) earliestPrimaryCol = idx;
+          scoreUnits += weightUnits;
+          if (weightUnits === PRIMARY_WEIGHT_UNITS) {
+            if (idx < earliestPrimaryCol) earliestPrimaryCol = idx;
+          } else if (idx < earliestAnyCol) {
+            earliestAnyCol = idx;
+          }
         }
       }
-      for (const term of intentTerms) {
-        const idx = lineLower.indexOf(term);
-        if (idx !== -1) {
-          score += INTENT_WEIGHT_CHUNK;
-          if (idx < earliestAnyCol) earliestAnyCol = idx;
-        }
-      }
-      for (const term of expansionTerms) {
-        const idx = lineLower.indexOf(term);
-        if (idx !== -1) {
-          score += EXPANSION_WEIGHT_CHUNK;
-          if (idx < earliestAnyCol) earliestAnyCol = idx;
-        }
-      }
-      if (score > bestLineScore) {
-        bestLineScore = score;
+      if (scoreUnits > bestLineScoreUnits) {
+        bestLineScoreUnits = scoreUnits;
         bestLineIdx = i;
-        bestLineMatchCol = Number.isFinite(earliestPrimaryCol)
+        const matchCol = Number.isFinite(earliestPrimaryCol)
           ? earliestPrimaryCol
           : Number.isFinite(earliestAnyCol)
             ? earliestAnyCol
             : 0;
+        bestLineClusterStart = matchCol;
+        bestLineClusterEnd = matchCol;
       }
     }
 
     let anchorLocalOffset = 0;
+    let anchorEndLocalOffset = 0;
     if (bestLineIdx >= 0) {
-      anchorLocalOffset = lineStarts[bestLineIdx]! + bestLineMatchCol;
+      anchorLocalOffset = lineStarts[bestLineIdx]! + bestLineClusterStart;
+      anchorEndLocalOffset = lineStarts[bestLineIdx]! + bestLineClusterEnd;
     } else if (
       vecChunkPos !== undefined &&
       vecChunkPos >= chunk.pos &&
       vecChunkPos < chunk.pos + chunk.text.length
     ) {
       anchorLocalOffset = vecChunkPos - chunk.pos;
+      anchorEndLocalOffset = anchorLocalOffset;
     }
 
-    const desiredStart = Math.max(0, anchorLocalOffset - RERANK_WINDOW_LEAD_CHARS);
+    const desiredStart = Math.max(
+      0,
+      anchorEndLocalOffset - MAX_RERANK_PASSAGE_CHARS,
+      Math.min(
+        anchorLocalOffset - RERANK_WINDOW_LEAD_CHARS,
+        Math.max(0, chunk.text.length - MAX_RERANK_PASSAGE_CHARS),
+      ),
+    );
     // Align window start to the nearest line boundary at or after desiredStart,
-    // snapping backward to a preceding newline only when the anchor still fits
-    // inside the focused window (preserving matches inside long unwrapped lines).
+    // snapping backward to a preceding newline only when the full matched cluster
+    // still fits inside the focused window (preserving long unwrapped lines).
     let startIdx = 0;
     if (desiredStart > 0) {
       const nl = chunk.text.indexOf("\n", desiredStart);
@@ -7112,6 +7252,7 @@ function buildRerankPassage(
         const prevNl = chunk.text.lastIndexOf("\n", desiredStart);
         if (
           prevNl !== -1 &&
+          anchorEndLocalOffset - (prevNl + 1) <= MAX_RERANK_PASSAGE_CHARS &&
           anchorLocalOffset - (prevNl + 1) <= MAX_RERANK_PASSAGE_CHARS - RERANK_WINDOW_LEAD_CHARS
         ) {
           startIdx = prevNl + 1;
@@ -7127,7 +7268,7 @@ function buildRerankPassage(
     let endIdx = Math.min(chunk.text.length, startIdx + MAX_RERANK_PASSAGE_CHARS);
     if (endIdx < chunk.text.length) {
       const lastNl = chunk.text.lastIndexOf("\n", endIdx);
-      if (lastNl > Math.max(anchorLocalOffset, startIdx + Math.floor(MAX_RERANK_PASSAGE_CHARS * 0.6))) {
+      if (lastNl >= anchorEndLocalOffset && lastNl > startIdx + Math.floor(MAX_RERANK_PASSAGE_CHARS * 0.6)) {
         endIdx = lastNl;
       }
     }

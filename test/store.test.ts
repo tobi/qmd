@@ -3171,6 +3171,162 @@ describe("Reciprocal Rank Fusion", () => {
     }
   });
 
+  test("structuredSearch preserves symbolic identifiers (C++, C#, .NET) and anchors long unwrapped lines on the densest query-term cluster", async () => {
+    const store = await createTestStore();
+    try {
+      const now = new Date().toISOString();
+      store.db.exec(`CREATE TABLE ${VEC_TABLE} (collection_id INTEGER, embedding BLOB)`);
+
+      // Case 1: Symbolic identifier `C++` must distinguish the later C++ memory
+      // section from an earlier Java memory section across chunks.
+      const symbolicBody = [
+        "# Runtime Guide",
+        "",
+        "## Java Memory",
+        "Java memory management uses garbage collection.",
+        "filler line ".repeat(350),
+        "",
+        "## C++ Memory",
+        "C++ memory management uses RAII and smart pointers.",
+      ].join("\n");
+      insertContent(store.db, "sym-hash", symbolicBody, now);
+      insertDocument(store.db, "docs", "runtimes.md", "Runtime Guide", "sym-hash", now, now);
+
+      // Case 2: Unwrapped >1,500-char paragraph with incidental `database` near start
+      // and the real `database replication` cluster near char 2,000.
+      const clusterBody =
+        `An incidental database note appears early. ${"background filler text ".repeat(90)}The database replication protocol uses quorum writes.`;
+      expect(clusterBody.length).toBeGreaterThan(2000);
+      insertContent(store.db, "cluster-hash", clusterBody, now);
+      insertDocument(store.db, "docs", "replication.md", "Replication Guide", "cluster-hash", now, now);
+
+      const captured: Record<string, string> = {};
+      Object.assign(store, {
+        llm: {
+          embedModelName: "local-test-embed",
+          embedBatch: vi.fn(async (texts: string[]) => texts.map(() => ({ embedding: [1, 0, 0, 0], model: "local-test-embed" }))),
+        },
+      });
+      store.rerank = vi.fn(async (_q: string, docs: { file: string; text: string }[]) => {
+        for (const d of docs) captured[d.file] = d.text;
+        return docs.map(d => ({ file: d.file, score: 0.9 }));
+      });
+      store.searchVec = vi.fn(async (q: string): Promise<SearchResult[]> => {
+        if (q.includes("C++")) {
+          return [{
+            filepath: "qmd://docs/runtimes.md",
+            displayPath: "docs/runtimes.md",
+            title: "Runtime Guide",
+            hash: "sym-hash",
+            docid: "sym-h1",
+            collectionName: "docs",
+            modifiedAt: now,
+            bodyLength: symbolicBody.length,
+            body: symbolicBody,
+            context: null,
+            metadata: {},
+            score: 0.9,
+            source: "vec",
+          }];
+        }
+        return [{
+          filepath: "qmd://docs/replication.md",
+          displayPath: "docs/replication.md",
+          title: "Replication Guide",
+          hash: "cluster-hash",
+          docid: "clu-h1",
+          collectionName: "docs",
+          modifiedAt: now,
+          bodyLength: clusterBody.length,
+          body: clusterBody,
+          context: null,
+          metadata: {},
+          score: 0.9,
+          source: "vec",
+        }];
+      });
+
+      await structuredSearch(store, [{ type: "vec", query: "C++ memory" }], { limit: 5 });
+      expect(captured["qmd://docs/runtimes.md"]).toContain("C++");
+      expect(captured["qmd://docs/runtimes.md"]).toContain("RAII");
+
+      // Case 1b: Ellipsis before quotes/parens (`..."C++"`) must strip all outer punctuation.
+      delete captured["qmd://docs/runtimes.md"];
+      await structuredSearch(store, [{ type: "vec", query: '..."C++" ...(memory)' }], { limit: 5 });
+      expect(captured["qmd://docs/runtimes.md"]).toContain("C++");
+      expect(captured["qmd://docs/runtimes.md"]).toContain("RAII");
+
+      await structuredSearch(store, [{ type: "vec", query: "database replication" }], { limit: 5 });
+      expect(captured["qmd://docs/replication.md"]).toContain("database replication");
+      expect(captured["qmd://docs/replication.md"]).toContain("quorum writes");
+
+      // Case 3: Exact integer weights prevent float drift from preferring a loose cluster
+      // (`zebra ... quorum raft`) over an earlier tight cluster (`quorum raft zebra`).
+      const floatBody =
+        `quorum raft zebra TIGHT_CLUSTER_WIN. ${"neutral filler words ".repeat(80)}zebra ${"padding text block ".repeat(58)}quorum raft LOOSE_CLUSTER_LOSS.`;
+      insertContent(store.db, "float-hash", floatBody, now);
+      insertDocument(store.db, "docs", "float.md", "Float Drift", "float-hash", now, now);
+
+      // Case 4: Nested expansion match (`nat` inside `internationalization`) must not shrink
+      // clusterEnd and slice the enclosing primary term at the 1,500-char boundary.
+      const nestedBody =
+        `${"a".repeat(130)}alpha ${"m".repeat(1354)}internationalization ${"z".repeat(400)}`;
+      insertContent(store.db, "nested-hash", nestedBody, now);
+      insertDocument(store.db, "docs", "nested.md", "Nested End", "nested-hash", now, now);
+
+      store.searchVec = vi.fn(async (q: string): Promise<SearchResult[]> => {
+        if (q.includes("zebra") || q.includes("quorum")) {
+          return [{
+            filepath: "qmd://docs/float.md",
+            displayPath: "docs/float.md",
+            title: "Float Drift",
+            hash: "float-hash",
+            docid: "flt-h1",
+            collectionName: "docs",
+            modifiedAt: now,
+            bodyLength: floatBody.length,
+            body: floatBody,
+            context: null,
+            metadata: {},
+            score: 0.9,
+            source: "vec",
+          }];
+        }
+        return [{
+          filepath: "qmd://docs/nested.md",
+          displayPath: "docs/nested.md",
+          title: "Nested End",
+          hash: "nested-hash",
+          docid: "nst-h1",
+          collectionName: "docs",
+          modifiedAt: now,
+          bodyLength: nestedBody.length,
+          body: nestedBody,
+          context: null,
+          metadata: {},
+          score: 0.9,
+          source: "vec",
+        }];
+      });
+
+      await structuredSearch(
+        store,
+        [{ type: "vec", query: "zebra" }, { type: "vec", query: "quorum raft" }],
+        { limit: 5 },
+      );
+      expect(captured["qmd://docs/float.md"]).toContain("TIGHT_CLUSTER_WIN");
+
+      await structuredSearch(
+        store,
+        [{ type: "vec", query: "alpha internationalization" }, { type: "vec", query: "nat" }],
+        { limit: 5 },
+      );
+      expect(captured["qmd://docs/nested.md"]).toContain("internationalization");
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
   test("RRF adds top-rank bonus", () => {
     // doc1 is #1 in list1, doc2 is #2 in list1
     const list1 = [makeResult("doc1", 0.9), makeResult("doc2", 0.8)];
