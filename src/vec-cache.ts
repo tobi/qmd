@@ -33,9 +33,7 @@ export interface VecCacheMatch {
 
 export interface VecCacheSnapshot {
   dataVersion: number;
-  rowCount: number;
-  maxRowid: number;
-  sumRowid: number;
+  schemaVersion: number;
   generation: number;
 }
 
@@ -72,6 +70,7 @@ interface DbVecCacheState {
   queryCount: number;
   generation: number;
   index: PackedVecIndex | null;
+  skipSnapshot: VecCacheSnapshot | null;
 }
 
 const cacheByDb = new WeakMap<Database, DbVecCacheState>();
@@ -80,28 +79,24 @@ let nextLocalGeneration = 1;
 function getState(db: Database): DbVecCacheState {
   let state = cacheByDb.get(db);
   if (!state) {
-    state = { queryCount: 0, generation: 0, index: null };
+    state = { queryCount: 0, generation: 0, index: null, skipSnapshot: null };
     cacheByDb.set(db, state);
   }
   return state;
 }
 
 /**
- * Cheap O(1) snapshot fingerprint of the vector table state: detects both
- * cross-connection writes (PRAGMA data_version) and same-connection mutations
- * (vector_rows count/max/sum plus local invalidation generation for in-place
- * vector overwrites that preserve rowids).
+ * Strictly O(1) snapshot fingerprint of the vector table state: detects
+ * cross-connection commits (PRAGMA data_version), DDL changes (PRAGMA
+ * schema_version), and same-connection mutations/releases (monotonic local
+ * generation) without scanning `vector_rows`.
  */
 export function readVecSnapshot(db: Database): VecCacheSnapshot {
   const dvRow = db.prepare("PRAGMA data_version").get() as { data_version?: number } | undefined;
-  const statsRow = db.prepare(
-    `SELECT COUNT(*) AS rowCount, COALESCE(MAX(id), 0) AS maxRowid, COALESCE(SUM(id), 0) AS sumRowid FROM ${VEC_ROWS_TABLE}`
-  ).get() as { rowCount: number; maxRowid: number; sumRowid: number } | undefined;
+  const svRow = db.prepare("PRAGMA schema_version").get() as { schema_version?: number } | undefined;
   return {
     dataVersion: dvRow?.data_version ?? 0,
-    rowCount: statsRow?.rowCount ?? 0,
-    maxRowid: statsRow?.maxRowid ?? 0,
-    sumRowid: statsRow?.sumRowid ?? 0,
+    schemaVersion: svRow?.schema_version ?? 0,
     generation: cacheByDb.get(db)?.generation ?? 0,
   };
 }
@@ -109,9 +104,7 @@ export function readVecSnapshot(db: Database): VecCacheSnapshot {
 export function snapshotsEqual(a: VecCacheSnapshot, b: VecCacheSnapshot): boolean {
   return (
     a.dataVersion === b.dataVersion &&
-    a.rowCount === b.rowCount &&
-    a.maxRowid === b.maxRowid &&
-    a.sumRowid === b.sumRowid &&
+    a.schemaVersion === b.schemaVersion &&
     a.generation === b.generation
   );
 }
@@ -489,14 +482,14 @@ function scheduleWorkerIdleCleanup(index: PackedVecIndex): void {
  * WAL commit. Streams vector_chunks00 via .iterate() directly into the final
  * SharedArrayBuffer to avoid doubling peak memory during pack.
  */
-function buildPackedIndexInTx(db: Database, snapshot: VecCacheSnapshot): PackedVecIndex | null {
-  const layout = vecLayout(db);
-  if (layout.kind !== "partitioned" || !layout.dimensions || layout.dimensions <= 0) {
-    return null;
-  }
+function buildPackedIndexInTx(
+  db: Database,
+  snapshot: VecCacheSnapshot,
+  layout: Extract<ReturnType<typeof vecLayout>, { kind: "partitioned" }>,
+  maxAllowedRows: number,
+): PackedVecIndex | null {
+  if (!layout.dimensions || layout.dimensions <= 0) return null;
   const dim = layout.dimensions;
-  if (snapshot.rowCount === 0 || snapshot.maxRowid > 0x7fffffff) return null;
-  if (snapshot.rowCount * dim * 4 > VEC_CACHE_MAX_BYTES) return null;
 
   try {
     const mappings = db.prepare(`
@@ -506,7 +499,7 @@ function buildPackedIndexInTx(db: Database, snapshot: VecCacheSnapshot): PackedV
       ORDER BY vr.collection_id ASC, vr.id ASC
     `).all() as { rowid: number; collectionId: number; chunkId: number; chunkOffset: number }[];
 
-    if (mappings.length === 0) return null;
+    if (mappings.length === 0 || mappings.length > maxAllowedRows) return null;
     const vecRowidCount = (db.prepare(`SELECT COUNT(*) AS c FROM ${layout.shadow.rowids}`).get() as { c: number }).c;
     if (vecRowidCount !== mappings.length) return null;
 
@@ -795,51 +788,119 @@ export function prepareCachedVecIndex(
   scan: (embedding: readonly number[], k: number, collectionId?: number) => Promise<VecCacheMatch[]>;
   scanBatch: (embeddings: readonly (readonly number[])[], k: number, collectionId?: number) => Promise<VecCacheMatch[][]>;
 } | null {
-  if (typeof SharedArrayBuffer === "undefined") return null;
+  // Never publish or serve the process-global cache from inside a caller-owned
+  // transaction: a nested savepoint sees uncommitted writes that would survive
+  // in RAM if the outer transaction later rolls back.
+  if (typeof SharedArrayBuffer === "undefined" || db.inTransaction) return null;
   const state = getState(db);
   state.queryCount++;
 
-  // Execute layout check, snapshot validation, and any index pack inside one
-  // atomic SQLite read transaction so concurrent WAL writes never tear reads.
-  const index = db.transaction((): PackedVecIndex | null => {
-    if (vecLayout(db).kind !== "partitioned") {
-      if (state.index) {
-        disposeIndex(state.index);
-        state.index = null;
+  // Fast O(1) validation path: reuse a matching packed index or a matching
+  // structural skip decision (small/oversized/non-partitioned DB) without
+  // scanning `vector_rows` or opening a transaction.
+  const fastSnap = readVecSnapshot(db);
+  let index: PackedVecIndex | null;
+  if (state.index && snapshotsEqual(state.index.snapshot, fastSnap)) {
+    index = state.index;
+  } else if (state.skipSnapshot && snapshotsEqual(state.skipSnapshot, fastSnap)) {
+    return null;
+  } else {
+    // Execute layout check, snapshot capture, bounded threshold checks, and
+    // index pack inside one atomic SQLite read transaction so concurrent WAL
+    // writes never tear reads.
+    index = db.transaction((): PackedVecIndex | null => {
+      const snapshot = readVecSnapshot(db);
+      if (state.index && snapshotsEqual(state.index.snapshot, snapshot)) {
+        return state.index;
       }
-      return null;
-    }
 
-    const snapshot = readVecSnapshot(db);
-    if (snapshot.rowCount < VEC_CACHE_MIN_VECTORS) {
-      // Drop any previously cached matrix and workers once deletions shrink
-      // the table below threshold instead of retaining up to 512 MiB.
-      if (state.index) {
-        disposeIndex(state.index);
-        state.index = null;
+      const layout = vecLayout(db);
+      if (layout.kind !== "partitioned" || !layout.dimensions || layout.dimensions <= 0) {
+        if (state.index) {
+          disposeIndex(state.index);
+          state.index = null;
+        }
+        state.skipSnapshot = snapshot;
+        return null;
       }
-      return null;
-    }
 
-    // Defer packing on the very first vector query of a cold connection for
-    // large DBs so single-shot CLI `qmd vsearch` avoids one-time pack overhead.
-    if (!state.index && !options?.forceWarm && state.queryCount < 2 && snapshot.rowCount > WORKER_MIN_VECTORS) {
-      return null;
-    }
+      const dim = layout.dimensions;
+      const maxAllowedRows = Math.floor(VEC_CACHE_MAX_BYTES / (dim * 4));
+      if (maxAllowedRows < VEC_CACHE_MIN_VECTORS) {
+        if (state.index) {
+          disposeIndex(state.index);
+          state.index = null;
+        }
+        state.skipSnapshot = snapshot;
+        return null;
+      }
 
-    if (!state.index || !snapshotsEqual(state.index.snapshot, snapshot)) {
+      const hasRowAtOffset = (offset: number): boolean =>
+        Boolean(db.prepare(`SELECT 1 FROM ${VEC_ROWS_TABLE} LIMIT 1 OFFSET ?`).get(offset));
+
+      if (!hasRowAtOffset(VEC_CACHE_MIN_VECTORS - 1)) {
+        // Drop any previously cached matrix and workers once deletions shrink
+        // the table below threshold instead of retaining up to 512 MiB.
+        if (state.index) {
+          disposeIndex(state.index);
+          state.index = null;
+        }
+        state.skipSnapshot = snapshot;
+        return null;
+      }
+
+      if (hasRowAtOffset(maxAllowedRows)) {
+        if (state.index) {
+          disposeIndex(state.index);
+          state.index = null;
+        }
+        state.skipSnapshot = snapshot;
+        return null;
+      }
+
+      const maxRow = db.prepare(
+        `SELECT COALESCE(MAX(id), 0) AS maxRowid FROM ${VEC_ROWS_TABLE}`
+      ).get() as { maxRowid: number } | undefined;
+      if ((maxRow?.maxRowid ?? 0) > 0x7fffffff) {
+        if (state.index) {
+          disposeIndex(state.index);
+          state.index = null;
+        }
+        state.skipSnapshot = snapshot;
+        return null;
+      }
+
+      if (dim !== embeddingDim) {
+        // Dispose any stale index/workers from an earlier snapshot, but do not
+        // cache skipSnapshot because dimension mismatch is caller-specific.
+        if (state.index) {
+          disposeIndex(state.index);
+          state.index = null;
+        }
+        return null;
+      }
+
+      // Defer packing on the very first vector query of a cold connection for
+      // large DBs so single-shot CLI `qmd vsearch` avoids one-time pack overhead.
+      if (!state.index && !options?.forceWarm && state.queryCount < 2 && hasRowAtOffset(WORKER_MIN_VECTORS)) {
+        return null;
+      }
+
       // Release the stale index and its SharedArrayBuffer before allocating the
       // replacement matrix so rebuilds do not temporarily double peak RAM.
       if (state.index) {
         disposeIndex(state.index);
         state.index = null;
       }
-      state.index = buildPackedIndexInTx(db, snapshot);
-      if (!state.index) return null;
-    }
-
-    return state.index;
-  })();
+      state.index = buildPackedIndexInTx(db, snapshot, layout, maxAllowedRows);
+      if (!state.index) {
+        state.skipSnapshot = snapshot;
+        return null;
+      }
+      state.skipSnapshot = null;
+      return state.index;
+    })();
+  }
 
   if (!index || index.dim !== embeddingDim) return null;
 
@@ -871,6 +932,7 @@ export function prepareCachedVecIndex(
 export function invalidateVecCache(db: Database): void {
   const state = getState(db);
   state.generation = nextLocalGeneration++;
+  state.skipSnapshot = null;
   disposeIndex(state.index);
   state.index = null;
 }
@@ -883,6 +945,7 @@ export function releaseVecCache(db: Database): void {
   // handles never reset generation back to 0 (preventing ABA snapshot matches).
   state.generation = nextLocalGeneration++;
   state.queryCount = 0;
+  state.skipSnapshot = null;
   disposeIndex(state.index);
   state.index = null;
 }

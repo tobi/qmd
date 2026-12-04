@@ -1,7 +1,8 @@
-import { describe, test, expect, afterEach } from "vitest";
+import { describe, test, expect, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Worker } from "node:worker_threads";
 import {
   createStore,
   deactivateDocument,
@@ -290,9 +291,7 @@ describe("vec-cache exact parity and invalidation", () => {
       releaseVecCache(freshSnapReader);
       const snapAfterRelease = readVecSnapshot(freshSnapReader);
       expect(snapAfterRelease.dataVersion).toBe(snapBeforeRead.dataVersion);
-      expect(snapAfterRelease.rowCount).toBe(snapBeforeRead.rowCount);
-      expect(snapAfterRelease.maxRowid).toBe(snapBeforeRead.maxRowid);
-      expect(snapAfterRelease.sumRowid).toBe(snapBeforeRead.sumRowid);
+      expect(snapAfterRelease.schemaVersion).toBe(snapBeforeRead.schemaVersion);
       expect(snapshotsEqual(snapBeforeRead, snapAfterRelease)).toBe(false);
     } finally {
       freshSnapReader.close();
@@ -410,5 +409,143 @@ describe("vec-cache exact parity and invalidation", () => {
     expect(overriddenRes).toEqual([]);
 
     store.close();
+  });
+
+  test("bypasses cache inside caller-owned transactions so rolled-back writes never leak into RAM", async () => {
+    const dbPath = makeTempDb();
+    const store = createStore(dbPath);
+    const now = new Date().toISOString();
+    const model = "local-test-embed";
+    store.ensureVecTable(4);
+    seedBackgroundDocs(store, model, now, VEC_CACHE_MIN_VECTORS);
+    insertContent(store.db, "tx-target", "committed doc", now);
+    insertDocument(store.db, "docs", "tx-target.md", "Tx Target", "tx-target", now, now);
+    insertEmbedding(store.db, "tx-target", 0, 42, unitVec(0, 0, 1, 0), model, now);
+
+    // Warm the cache on committed state.
+    expect(prepareCachedVecIndex(store.db, 4, { forceWarm: true })).not.toBeNull();
+    const query = Array.from(unitVec(1, 0, 0, 0));
+
+    // Caller opens a transaction, overwrites tx-target to match query, runs a
+    // precomputed search while inTransaction, then rolls back.
+    store.db.exec("BEGIN");
+    try {
+      insertEmbedding(store.db, "tx-target", 0, 999, unitVec(1, 0, 0, 0), model, now);
+      expect(store.db.inTransaction).toBe(true);
+      expect(prepareCachedVecIndex(store.db, 4, { forceWarm: true })).toBeNull();
+      const inTxResults = await searchVec(store.db, "q", model, 5, "docs", undefined, query);
+      expect(inTxResults[0]?.filepath).toBe("qmd://docs/tx-target.md");
+      expect(inTxResults[0]?.chunkPos).toBe(999);
+    } finally {
+      store.db.exec("ROLLBACK");
+    }
+
+    // After rollback, committed state (vector [0,0,1,0], pos=42) must be served,
+    // never the rolled-back [1,0,0,0] / pos=999 snapshot.
+    expect(store.db.inTransaction).toBe(false);
+    const afterRollback = await searchVec(store.db, "q", model, 5, "docs", undefined, query);
+    const targetAfter = afterRollback.find(r => r.filepath === "qmd://docs/tx-target.md");
+    expect(targetAfter?.chunkPos).toBe(42);
+    expect(targetAfter?.score ?? 0).toBeLessThan(0.5);
+
+    store.close();
+  });
+
+  test("O(1) snapshot validation and skipSnapshot fast-reject avoid scanning vector_rows on warm hits", () => {
+    const dbPath = makeTempDb();
+    const store = createStore(dbPath);
+    const now = new Date().toISOString();
+    const model = "local-test-embed";
+    store.ensureVecTable(4);
+
+    // Small DB (< VEC_CACHE_MIN_VECTORS): first call caches skipSnapshot, second call skips in O(1).
+    insertContent(store.db, "small-1", "small doc", now);
+    insertDocument(store.db, "docs", "small.md", "Small", "small-1", now, now);
+    insertEmbedding(store.db, "small-1", 0, 0, unitVec(1, 0, 0, 0), model, now);
+
+    expect(prepareCachedVecIndex(store.db, 4, { forceWarm: true })).toBeNull();
+
+    const originalPrepare = store.db.prepare.bind(store.db);
+    const preparedSql: string[] = [];
+    store.db.prepare = ((sql: string) => {
+      preparedSql.push(sql);
+      return originalPrepare(sql);
+    }) as typeof store.db.prepare;
+
+    try {
+      // Second call on unchanged small DB must skip via O(1) PRAGMAs only (no vector_rows query).
+      expect(prepareCachedVecIndex(store.db, 4, { forceWarm: true })).toBeNull();
+      expect(preparedSql.some(s => s.includes("vector_rows"))).toBe(false);
+
+      // readVecSnapshot itself must also perform zero vector_rows queries.
+      preparedSql.length = 0;
+      const snap = readVecSnapshot(store.db);
+      expect(snap.dataVersion).toBeGreaterThanOrEqual(0);
+      expect(snap.schemaVersion).toBeGreaterThan(0);
+      expect(preparedSql.some(s => s.includes("vector_rows"))).toBe(false);
+    } finally {
+      store.db.prepare = originalPrepare;
+    }
+
+    // Growing the table to >= VEC_CACHE_MIN_VECTORS invalidates skipSnapshot and warms cache;
+    // subsequent warm hits also perform zero vector_rows queries.
+    seedBackgroundDocs(store, model, now, VEC_CACHE_MIN_VECTORS);
+    expect(prepareCachedVecIndex(store.db, 4, { forceWarm: true })).not.toBeNull();
+
+    preparedSql.length = 0;
+    store.db.prepare = ((sql: string) => {
+      preparedSql.push(sql);
+      return originalPrepare(sql);
+    }) as typeof store.db.prepare;
+    try {
+      expect(prepareCachedVecIndex(store.db, 4, { forceWarm: true })).not.toBeNull();
+      expect(preparedSql.some(s => s.includes("vector_rows"))).toBe(false);
+    } finally {
+      store.db.prepare = originalPrepare;
+    }
+
+    store.close();
+  });
+
+  test("disposes stale index and workers on cross-connection dimension change without poisoning skipSnapshot", async () => {
+    const dbPath = makeTempDb();
+    const writer = createStore(dbPath);
+    const reader = openDatabase(dbPath);
+    loadSqliteVec(reader);
+    const now = new Date().toISOString();
+    const model = "local-test-embed";
+    const terminateSpy = vi.spyOn(Worker.prototype, "terminate");
+
+    try {
+      writer.ensureVecTable(4);
+      seedBackgroundDocs(writer, model, now, 4200);
+
+      const warm4 = prepareCachedVecIndex(reader, 4, { forceWarm: true });
+      expect(warm4).not.toBeNull();
+      await warm4!.scan([1, 0, 0, 0], 5);
+      expect(terminateSpy).not.toHaveBeenCalled();
+
+      // Cross-connection rebuild with a different embedding dimension (8d).
+      writer.db.exec("DROP TABLE IF EXISTS vectors_by_collection; DELETE FROM vector_rows; DELETE FROM content_vectors;");
+      writer.ensureVecTable(8);
+      writer.db.transaction(() => {
+        for (let i = 0; i < VEC_CACHE_MIN_VECTORS; i++) {
+          const v = new Float32Array([1, 0, 0, 0, 0, 0, 0, 0]);
+          insertEmbedding(writer.db, `bg_${i}`, 0, 0, v, model, now);
+        }
+      })();
+
+      // Calling with old dim=4 must return null AND immediately dispose stale workers.
+      expect(prepareCachedVecIndex(reader, 4, { forceWarm: true })).toBeNull();
+      expect(terminateSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+      // Calling with the new matching dim=8 must still warm cleanly (skipSnapshot not poisoned).
+      expect(prepareCachedVecIndex(reader, 8, { forceWarm: true })).not.toBeNull();
+    } finally {
+      releaseVecCache(reader);
+      terminateSpy.mockRestore();
+      reader.close();
+      writer.close();
+    }
   });
 });

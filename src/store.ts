@@ -1754,6 +1754,7 @@ function ensureVecTableInternal(db: Database, dimensions: number): void {
     dropVectorIndex(db);
   }
   createPartitionedVecTable(db, dimensions);
+  invalidateVecCache(db);
 }
 
 // =============================================================================
@@ -5719,6 +5720,7 @@ export async function searchVec(db: Database, query: string, model: string, limi
           session?.signal.throwIfAborted();
         }
 
+        if (db.inTransaction) break;
         const attempt = db.transaction((): { kind: "done"; results: SearchResult[] } | { kind: "widen"; indices: number[] } | { kind: "fallback" } => {
           if (!hasVectorIndex(db)) return { kind: "done", results: [] };
           assertRemoteEmbeddingBoundary(db, model, collectionName, filter);
@@ -5816,6 +5818,7 @@ async function searchVecBatchCached(
   }
 
   while (true) {
+    if (db.inTransaction) return null;
     const attempt = db.transaction((): { kind: "done"; results: SearchResult[][] } | { kind: "widen"; pairs: [number, number][] } | { kind: "fallback" } => {
       if (!hasVectorIndex(db)) return { kind: "done", results: embeddings.map(() => []) };
       assertRemoteEmbeddingBoundary(db, model, collectionName, undefined);
