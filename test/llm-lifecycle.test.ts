@@ -763,30 +763,54 @@ describe("LlamaCpp resource lifecycle", () => {
       const match = /^id=(\d+):/.exec(text);
       return match ? Number(match[1]) / 100 : 0;
     };
-    const makeRankCtx = () => ({
-      rankAll: async (_query: string, texts: string[]) => texts.map(scoreText),
+    const ctxBatches: string[][] = [[], []];
+    const makeRankCtx = (ctxIdx: number) => ({
+      rankAll: async (_query: string, texts: string[]) => {
+        ctxBatches[ctxIdx]!.push(...texts);
+        return texts.map(scoreText);
+      },
       dispose: async () => {},
     });
     seam.rerankModel = fakeRerankModel;
-    seam.rerankContexts = [makeRankCtx(), makeRankCtx()];
+    seam.rerankContexts = [makeRankCtx(0), makeRankCtx(1)];
     seam.ensureRerankModel = async () => fakeRerankModel;
     seam.ensureRerankContexts = async () => seam.rerankContexts;
 
+    // >= 11 distinct texts so activeContextCount > 1 (RERANK_TARGET_DOCS_PER_CONTEXT = 10)
+    // and both contexts execute the LPT bucket-assignment + score-scattering branch.
+    const specs: { file: string; id: number; pad: number }[] = [
+      { file: "doc01.md", id: 10, pad: 8 },
+      { file: "doc02.md", id: 95, pad: 420 },
+      { file: "doc03.md", id: 45, pad: 150 },
+      { file: "doc04.md", id: 80, pad: 12 },
+      { file: "doc05.md", id: 30, pad: 390 },
+      { file: "doc06.md", id: 60, pad: 220 },
+      { file: "doc07.md", id: 25, pad: 5 },
+      { file: "doc08.md", id: 85, pad: 310 },
+      { file: "doc09.md", id: 50, pad: 90 },
+      { file: "doc10.md", id: 70, pad: 260 },
+      { file: "doc11.md", id: 40, pad: 180 },
+      { file: "doc12.md", id: 90, pad: 40 },
+    ];
     const docs = [
-      { file: "short.md", text: "id=10: tiny" },
-      { file: "long.md", text: `id=90: ${"x".repeat(400)}` },
-      { file: "mid.md", text: `id=50: ${"y".repeat(120)}` },
-      { file: "tiny2.md", text: "id=70: ok" },
-      { file: "long2.md", text: `id=30: ${"z".repeat(350)}` },
+      ...specs.map(s => ({ file: s.file, text: `id=${s.id}: ${"x".repeat(s.pad)}` })),
+      // Duplicate text verifies deduplication + fan-out across original indices.
+      { file: "doc02_dup.md", text: `id=95: ${"x".repeat(420)}` },
     ];
     const res = await llm.rerank("query", docs);
-    expect(res.results.map(r => [r.file, r.score])).toEqual([
-      ["long.md", 0.9],
-      ["tiny2.md", 0.7],
-      ["mid.md", 0.5],
-      ["long2.md", 0.3],
-      ["short.md", 0.1],
-    ]);
+    expect(ctxBatches[0]!.length).toBeGreaterThan(0);
+    expect(ctxBatches[1]!.length).toBeGreaterThan(0);
+    expect(ctxBatches[0]!.length + ctxBatches[1]!.length).toBe(specs.length);
+    // Heaviest two documents (doc02 pad=420, doc05 pad=390) must be split across contexts by LPT.
+    const heavy0InCtx0 = ctxBatches[0]!.some(t => t.startsWith("id=95:"));
+    const heavy1InCtx0 = ctxBatches[0]!.some(t => t.startsWith("id=30:"));
+    expect(heavy0InCtx0).not.toBe(heavy1InCtx0);
+
+    const expected = [
+      ...specs.map(s => [s.file, s.id / 100] as const),
+      ["doc02_dup.md", 0.95] as const,
+    ].sort((a, b) => b[1] - a[1]);
+    expect(res.results.map(r => [r.file, r.score])).toEqual(expected);
     await llm.dispose();
   });
 
