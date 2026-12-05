@@ -80,8 +80,8 @@ import {
 } from "./llm.js";
 export { RemoteEmbedder } from "./remote-embed.js";
 export type { RemoteEmbedOptions } from "./remote-embed.js";
-export { JevReranker } from "./jev.js";
-export type { JevRerankOptions } from "./jev.js";
+export { JevReranker, isRemoteRerankModel, parseDecisionModelUri } from "./jev.js";
+export type { JevRerankOptions, DecisionRerankStyle, DecisionRerankApi, ParsedDecisionModel } from "./jev.js";
 export { createCommandProcessor } from "./processors.js";
 export type { DocumentProcessor, ProcessorInput, ProcessorDocument, CommandProcessorSpec } from "./processors.js";
 import { snapshotProcessor, type DocumentProcessor } from "./processors.js";
