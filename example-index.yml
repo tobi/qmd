@@ -61,14 +61,14 @@ collections:
       "/": "External wiki — automatically pulled on every qmd update"
 
   # ── Ignore patterns: exclude files from indexing ───────────────────────────
-  # YAML-only — there is no CLI command for this. Additive with the built-in
-  # exclusions (node_modules, .git, .cache, vendor, dist, build), which you
-  # cannot un-ignore. Non-markdown patterns work too.
+  # A quoted exception such as "!**/build/**" lets this collection index notes
+  # under build/. The other built-in exclusions and the rules below still apply.
   project-docs:
     path: ~/work/project
     pattern: "**/*.{md,mdx,txt}"
     ignore:
       - "drafts/**"           # skip draft documents
+      # - "!**/build/**"      # include build/ documentation at any depth
       - "*.tmp"               # skip temp files
       - "archive/2023/**"     # skip old archive
     context:
