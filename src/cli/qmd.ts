@@ -2453,7 +2453,7 @@ function resolveAndValidateConfiguredModels(config: CollectionConfig): { embed: 
   if (isRemoteEmbedModel(models.embed)) new RemoteEmbedder(models.embed, current.embedOptions);
   else if (current.embedOptions !== undefined) throw new Error("embedOptions requires a remote embedding URI");
   if (isJevModel(models.rerank)) new JevReranker(models.rerank, current.rerankOptions);
-  else if (current.rerankOptions !== undefined) throw new Error("rerankOptions requires a typesafe: rerank model");
+  else if (current.rerankOptions !== undefined) throw new Error("rerankOptions requires a remote rerank model (typesafe:model or http[s]://endpoint#model)");
   return models;
 }
 
@@ -4208,7 +4208,7 @@ function collectEnvironmentOverrides(activeModels: { embed: string; generate: st
     const consequence = configured && configured !== raw
       ? `set but ignored because index models.${key} is configured as ${configured}`
       : `sets the active ${key} model to ${active}; changes embedding/search semantics and may require \`qmd pull\` plus \`qmd embed\``;
-    overrides.push({ name, value: key === "embed" && isRemoteEmbedModel(raw) ? "<remote URI>" : envValueForDisplay(raw), consequence });
+    overrides.push({ name, value: (key === "embed" && isRemoteEmbedModel(raw)) || (key === "rerank" && /^https?:/i.test(raw)) ? "<remote URI>" : envValueForDisplay(raw), consequence });
   };
 
   add("INDEX_PATH", "overrides the SQLite index path; QMD reads/writes a different database");
@@ -4291,7 +4291,7 @@ function checkModelDefaults(activeModels: { embed: string; generate: string; rer
     } else if (check.configured && check.configured !== check.defaultModel) {
       notes.push(`${check.role}: index ${check.configured} (default ${check.defaultModel}; might be ok)`);
     } else if (envValue && check.active !== envValue) {
-      const display = check.key === "embed" && isRemoteEmbedModel(envValue) ? "<remote URI>" : envValue;
+      const display = (check.key === "embed" && isRemoteEmbedModel(envValue)) || (check.key === "rerank" && /^https?:/i.test(envValue)) ? "<remote URI>" : envValue;
       notes.push(`${check.role}: ${check.envName} is set to ${display} but index config uses ${check.active}`);
     }
   }
@@ -4313,7 +4313,10 @@ function checkModelCache(activeModels: { embed: string; generate: string; rerank
   const unique = new Map<string, string[]>();
   for (const [role, model] of models) {
     if (role === "reranking" && isJevModel(model)) {
-      doctorCheck("rerank configuration", true, "configured remote TypeSafe (not probed; no local download)");
+      const label = model.startsWith("typesafe:")
+        ? "configured remote TypeSafe (not probed; no local download)"
+        : "configured remote decision model (not probed; no local download)";
+      doctorCheck("rerank configuration", true, label);
       continue;
     }
     if (role === "embedding" && isRemoteEmbedModel(model)) {
@@ -5114,7 +5117,7 @@ if (isMain) {
         activeModels.rerank,
       ];
       if (isRemoteEmbedModel(activeModels.embed)) console.log("Embedding: configured remote; no local download (not probed)");
-      if (isJevModel(activeModels.rerank)) console.log("Reranking: configured remote TypeSafe; no local download (not probed)");
+      if (isJevModel(activeModels.rerank)) console.log(activeModels.rerank.startsWith("typesafe:") ? "Reranking: configured remote TypeSafe; no local download (not probed)" : "Reranking: configured remote decision model; no local download (not probed)");
       console.log(`${c.bold}Pulling models${c.reset}`);
       const results = await pullModels(models, {
         refresh,
