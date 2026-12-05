@@ -3633,9 +3633,14 @@ export function deleteInactiveDocuments(db: Database): number {
  * Returns the number of orphaned content hashes deleted.
  */
 export function cleanupOrphanedContent(db: Database): number {
+  // Read candidate rowids from the covering hash index so the scan doesn't
+  // load document bodies. SQLite can then seek directly to the orphan rows.
   const result = db.prepare(`
     DELETE FROM content
-    WHERE hash NOT IN (SELECT DISTINCT hash FROM documents)
+    WHERE rowid IN (
+      SELECT c.rowid FROM content c
+      WHERE c.hash NOT IN (SELECT DISTINCT hash FROM documents)
+    )
   `).run();
   return result.changes;
 }
