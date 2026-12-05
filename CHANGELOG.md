@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `qmd serve` runs the embedding, rerank and query-expansion models in one HTTP server, and `QMD_REMOTE_URL` (or `--remote-url`) points the CLI, SDK and MCP server at it, so several clients or hosts share one copy of the models instead of each loading its own. #663 (thanks @jaylfc, @brettdavies, @ahmedibrahim085)
+
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
