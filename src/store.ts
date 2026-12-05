@@ -5147,11 +5147,15 @@ const FTS5_SEPARATOR_RUN = /[^\p{L}\p{N}'_]+/u;
  * ["src", "lib", "i18n", "ts"], and a term with no separator in it comes back
  * as a single part. Callers join the parts into an FTS5 phrase, which is what
  * makes the parts have to be adjacent in the document rather than merely all
- * present. Parts that sanitize to nothing are dropped, so a term that is all
- * punctuation yields an empty list and the caller skips it.
+ * present. Parts with no letter or digit are dropped, so a term that is all
+ * punctuation (including a lone `'` or `_`) yields an empty list and the
+ * caller skips it.
  */
 function splitFTS5CompoundTerm(term: string): string[] {
-  return term.split(FTS5_SEPARATOR_RUN).map(p => sanitizeFTS5Term(p)).filter(p => p);
+  // A part needs a letter or a digit: `'` and `_` survive sanitizing, but a
+  // part made only of them is no token to the tokenizer, and as an empty
+  // phrase it would make the whole AND match nothing.
+  return term.split(FTS5_SEPARATOR_RUN).map(p => sanitizeFTS5Term(p)).filter(p => /[\p{L}\p{N}]/u.test(p));
 }
 
 /**

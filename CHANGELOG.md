@@ -5,6 +5,7 @@
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
+- A lex term made only of `'` or `_` no longer makes the whole query return nothing; it is skipped like other punctuation.
 
 ## [2.9.0] - 2026-11-17
 
