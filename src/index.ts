@@ -700,7 +700,6 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
     generateModel: configuredConfig?.models?.generate,
     rerankModel: configuredConfig?.models?.rerank,
     rerankOptions: configuredConfig?.models?.rerankOptions,
-    inactivityTimeoutMs: 5 * 60 * 1000,
     disposeModelsOnInactivity: true,
   });
   const internal = createStoreInternal(options.dbPath);
