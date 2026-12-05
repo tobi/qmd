@@ -49,6 +49,14 @@ import {
   type VecLayout,
 } from "./vec-layout.js";
 import {
+  invalidateVecCache,
+  prepareCachedVecIndex,
+  readVecSnapshot,
+  releaseVecCache,
+  snapshotsEqual,
+  type VecCacheMatch,
+} from "./vec-cache.js";
+import {
   FTS_SYNC_TRIGGERS_VERSION,
   getUserVersion,
   migrateVectorLayout,
@@ -1717,6 +1725,7 @@ function dropVectorIndex(db: Database): void {
     db.exec(`DROP TABLE IF EXISTS ${VEC_TABLE}`);
     db.exec(`DELETE FROM ${VEC_ROWS_TABLE}`);
   }).immediate();
+  invalidateVecCache(db);
 }
 
 function ensureVecTableInternal(db: Database, dimensions: number): void {
@@ -1727,7 +1736,11 @@ function ensureVecTableInternal(db: Database, dimensions: number): void {
   }
   let layout = vecLayout(db);
   if (layout.kind === "legacy") {
-    migrateVectorLayout(db, { sqliteVecAvailable: true, onProgress: vectorMigrationReporter() });
+    try {
+      migrateVectorLayout(db, { sqliteVecAvailable: true, onProgress: vectorMigrationReporter() });
+    } finally {
+      invalidateVecCache(db);
+    }
     layout = vecLayout(db);
   }
   if (layout.kind === "partitioned") {
@@ -1741,6 +1754,7 @@ function ensureVecTableInternal(db: Database, dimensions: number): void {
     dropVectorIndex(db);
   }
   createPartitionedVecTable(db, dimensions);
+  invalidateVecCache(db);
 }
 
 // =============================================================================
@@ -3088,7 +3102,10 @@ export function createStore(dbPath?: string): Store {
   const store: Store = {
     db,
     dbPath: resolvedPath,
-    close: () => db.close(),
+    close: () => {
+      releaseVecCache(db);
+      db.close();
+    },
     ensureVecTable: (dimensions: number) => ensureVecTableInternal(db, dimensions),
 
     // Index health
@@ -3126,7 +3143,7 @@ export function createStore(dbPath?: string): Store {
 
     // Search
     searchFTS: (query: string, limit?: number, collectionName?: string | readonly string[], filter?: MetadataFilter) => searchFTS(db, query, limit, collectionName, filter),
-    searchVec: (query: string, model: string, limit?: number, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], filter?: MetadataFilter) => searchVec(db, query, model, limit, collectionName, session, precomputedEmbedding, getLlm(store), filter),
+    searchVec: tagDefaultSearchVec((query: string, model: string, limit?: number, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], filter?: MetadataFilter) => searchVec(db, query, model, limit, collectionName, session, precomputedEmbedding, getLlm(store), filter)),
 
     // Query expansion & reranking
     expandQuery: (query: string, model?: string) => expandQuery(query, model ?? store.llm?.generateModelName ?? DEFAULT_QUERY_MODEL, db, store.llm),
@@ -3724,7 +3741,9 @@ export function cleanupOrphanedVectors(db: Database): number {
       return Math.max(orphanRows.length, orphanedChunks);
     });
 
-    return cleanup.immediate();
+    const deleted = cleanup.immediate();
+    if (deleted > 0) invalidateVecCache(db);
+    return deleted;
   });
 }
 
@@ -3853,26 +3872,32 @@ export function repackVectors(db: Database, onChunk?: (moved: number, total: num
   const vectorOf = db.prepare(`SELECT embedding FROM ${layout.table} WHERE rowid = ?`);
   const remove = db.prepare(`DELETE FROM ${layout.table} WHERE rowid = ?`);
   const insert = db.prepare(`INSERT INTO ${layout.table} (rowid, collection_id, embedding) VALUES (?, ?, ?)`);
-  plan.sparse.forEach((chunkId, i) => {
-    db.transaction(() => {
-      // Read the chunk again under the write lock: since the plan was made, a
-      // concurrent embed or update may have emptied it, made it its
-      // partition's newest, or deleted a row whose rowid now belongs to
-      // another partition.
-      const chunk = chunkOf.get(chunkId) as VecChunkRow | undefined;
-      if (!chunk) return;
-      if ((newestOf.get(chunk.partition) as { chunkId: number }).chunkId === chunkId) return;
-      const rowids = new DataView(chunk.rowids.buffer, chunk.rowids.byteOffset, chunk.rowids.byteLength);
-      for (const slot of liveSlots(chunk)) {
-        const rowid = rowids.getBigInt64(slot * 8, true);
-        const row = vectorOf.get(rowid) as { embedding: Uint8Array } | undefined;
-        if (row === undefined) continue;
-        remove.run(rowid);
-        insert.run(rowid, vecInteger(chunk.partition), row.embedding);
-      }
-    }).immediate();
-    onChunk?.(i + 1, plan.sparse.length);
-  });
+  let mutated = false;
+  try {
+    plan.sparse.forEach((chunkId, i) => {
+      db.transaction(() => {
+        // Read the chunk again under the write lock: since the plan was made, a
+        // concurrent embed or update may have emptied it, made it its
+        // partition's newest, or deleted a row whose rowid now belongs to
+        // another partition.
+        const chunk = chunkOf.get(chunkId) as VecChunkRow | undefined;
+        if (!chunk) return;
+        if ((newestOf.get(chunk.partition) as { chunkId: number }).chunkId === chunkId) return;
+        const rowids = new DataView(chunk.rowids.buffer, chunk.rowids.byteOffset, chunk.rowids.byteLength);
+        for (const slot of liveSlots(chunk)) {
+          const rowid = rowids.getBigInt64(slot * 8, true);
+          const row = vectorOf.get(rowid) as { embedding: Uint8Array } | undefined;
+          if (row === undefined) continue;
+          remove.run(rowid);
+          insert.run(rowid, vecInteger(chunk.partition), row.embedding);
+          mutated = true;
+        }
+      }).immediate();
+      onChunk?.(i + 1, plan.sparse.length);
+    });
+  } finally {
+    if (mutated) invalidateVecCache(db);
+  }
   return vectorTableLayout(db);
 }
 
@@ -4768,6 +4793,7 @@ function deleteVectorPartition(db: Database, collectionName: string): void {
   }
   db.prepare(`DELETE FROM ${VEC_ROWS_TABLE} WHERE collection_id = ?`).run(collectionId);
   deleteCollectionId(db, collectionName);
+  invalidateVecCache(db);
 }
 
 /**
@@ -5607,20 +5633,275 @@ function assertRemoteEmbeddingBoundary(db: Database, model: string, collectionNa
   if (foreign) throw new Error("Vector space mismatch; re-embed the selected collections with the configured model");
 }
 
+const DEFAULT_SEARCH_VEC_TAG = Symbol("qmd.defaultSearchVec");
+
+type TaggedSearchVec = Store["searchVec"] & { [DEFAULT_SEARCH_VEC_TAG]?: true };
+
+function tagDefaultSearchVec(fn: Store["searchVec"]): Store["searchVec"] {
+  (fn as TaggedSearchVec)[DEFAULT_SEARCH_VEC_TAG] = true;
+  return fn;
+}
+
+function isDefaultSearchVec(fn: Store["searchVec"]): boolean {
+  return (fn as TaggedSearchVec)[DEFAULT_SEARCH_VEC_TAG] === true;
+}
+
+function hydrateVecDocuments(
+  db: Database,
+  docs: VecDocumentMatch[],
+  limit: number,
+): SearchResult[] {
+  const bodyOf = db.prepare(`SELECT ${cappedBodySql("doc")} AS doc FROM content WHERE hash = ?`);
+  return docs
+    .sort((a, b) => a.distance - b.distance || compareFilepaths(a, b))
+    .slice(0, limit)
+    .flatMap((row): SearchResult[] => {
+      const content = bodyOf.get(row.hash) as { doc: string } | null | undefined;
+      if (content == null) return [];
+      const body = content.doc;
+      const col = row.filepath.split("//")[1]?.split("/")[0] || "";
+      return [{
+        filepath: row.filepath,
+        displayPath: row.display_path,
+        title: row.title,
+        hash: row.hash,
+        docid: getDocid(row.hash),
+        collectionName: col,
+        modifiedAt: "",
+        bodyLength: body.length,
+        body,
+        context: getContextForFile(db, row.filepath),
+        metadata: parseMetadataJson(row.metadata_json),
+        score: 1 - row.distance,
+        source: "vec" as const,
+        chunkPos: row.pos,
+      }];
+    });
+}
+
 export async function searchVec(db: Database, query: string, model: string, limit: number = 20, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], llm?: LlamaCpp, filter?: MetadataFilter): Promise<SearchResult[]> {
-  if (!hasVectorIndex(db)) return [];
-  // No read transaction spans HTTP. Fail before paying for a query, then
-  // recheck after the await in the SAME snapshot as KNN and document resolution.
-  assertRemoteEmbeddingBoundary(db, model, collectionName, filter);
-  const embedding = precomputedEmbedding ?? await getEmbedding(query, model, true, session, llm);
-  if (!embedding) return [];
+  let embedding: number[] | null;
+  if (precomputedEmbedding !== undefined) {
+    embedding = precomputedEmbedding;
+  } else {
+    if (!hasVectorIndex(db)) return [];
+    // No read transaction spans HTTP. Fail before paying for a query, then
+    // recheck after the await in the SAME snapshot as KNN and document resolution.
+    assertRemoteEmbeddingBoundary(db, model, collectionName, filter);
+    embedding = await getEmbedding(query, model, true, session, llm);
+    if (!embedding) return [];
+  }
   session?.signal.throwIfAborted();
+
+  // Parallel exact Float32 vector cache path for unfiltered queries on warm
+  // connections. Raw rowid matches are scanned off-thread, then ALL document
+  // resolution, active-row filtering, metadata, context, and body loads run
+  // atomically inside one SQLite read transaction against the validated snapshot.
+  if (!filter && hasVectorIndex(db)) {
+    const cached = prepareCachedVecIndex(db, embedding.length);
+    if (cached) {
+      const names = scopedCollectionNames(collectionName);
+      let collectionIds: number[] | undefined;
+      if (names) {
+        collectionIds = Array.from(resolveCollectionIds(db, names).values());
+        if (collectionIds.length === 0) return [];
+      }
+      const scanTargets: VecScanTarget[] = collectionIds
+        ? collectionIds.map(collectionId => ({ collectionId }))
+        : [{}];
+      const initK = Math.max(1, Math.min(SQLITE_VEC_MAX_K, limit * 3));
+      const targetK = scanTargets.map(() => initK);
+      const targetMatches: VecCacheMatch[][] = new Array(scanTargets.length);
+
+      let pendingIndices = scanTargets.map((_, i) => i);
+      while (pendingIndices.length > 0) {
+        for (const ti of pendingIndices) {
+          targetMatches[ti] = await cached.scan(embedding, targetK[ti]!, scanTargets[ti]!.collectionId);
+          session?.signal.throwIfAborted();
+        }
+
+        if (db.inTransaction) break;
+        const attempt = db.transaction((): { kind: "done"; results: SearchResult[] } | { kind: "widen"; indices: number[] } | { kind: "fallback" } => {
+          if (!hasVectorIndex(db)) return { kind: "done", results: [] };
+          assertRemoteEmbeddingBoundary(db, model, collectionName, filter);
+          if (!snapshotsEqual(readVecSnapshot(db), cached.snapshot)) return { kind: "fallback" };
+          if (names) {
+            const currentIds = Array.from(resolveCollectionIds(db, names).values());
+            if (
+              currentIds.length !== collectionIds!.length ||
+              currentIds.some((id, idx) => id !== collectionIds![idx])
+            ) {
+              return { kind: "fallback" };
+            }
+          }
+
+          const resolve = vecDocumentResolver(db);
+          const allDocs: VecDocumentMatch[] = [];
+          const widen: number[] = [];
+          for (let ti = 0; ti < scanTargets.length; ti++) {
+            const matches = targetMatches[ti]!;
+            const docs = resolve(matches);
+            const vecK = targetK[ti]!;
+            if (docs.length < limit && matches.length >= vecK && vecK < SQLITE_VEC_MAX_K) {
+              widen.push(ti);
+            } else {
+              allDocs.push(...docs);
+            }
+          }
+          if (widen.length > 0) return { kind: "widen", indices: widen };
+          return { kind: "done", results: hydrateVecDocuments(db, allDocs, limit) };
+        })();
+
+        if (attempt.kind === "done") return attempt.results;
+        if (attempt.kind === "fallback") break;
+        for (const ti of attempt.indices) {
+          targetK[ti] = Math.max(1, Math.min(SQLITE_VEC_MAX_K, targetK[ti]! * 2));
+        }
+        pendingIndices = attempt.indices;
+      }
+    }
+  }
 
   return db.transaction(() => {
     if (!hasVectorIndex(db)) return [];
     assertRemoteEmbeddingBoundary(db, model, collectionName, filter);
     return searchVecSnapshot(db, embedding, limit, collectionName, filter);
   })();
+}
+
+/**
+ * Multi-query exact Float32 vector batch scan over the cached matrix.
+ *
+ * Streams the packed vector matrix once across all query embeddings so hybrid
+ * and structured multi-query lookups avoid scanning DDR RAM once per expansion.
+ * All document resolution, active-row filtering, metadata, context, and body
+ * hydration run atomically inside one SQLite read transaction against the
+ * validated snapshot. Returns `null` whenever the cache cannot serve the batch
+ * so callers fall back to per-query `store.searchVec()`.
+ */
+async function searchVecBatchCached(
+  db: Database,
+  embeddings: readonly number[][],
+  model: string,
+  limit: number,
+  collectionName: string | readonly string[] | undefined,
+  signal: AbortSignal | undefined,
+): Promise<SearchResult[][] | null> {
+  if (embeddings.length < 2 || !hasVectorIndex(db)) return null;
+  const dim = embeddings[0]!.length;
+  if (dim <= 0 || embeddings.some(e => e.length !== dim)) return null;
+
+  const cached = prepareCachedVecIndex(db, dim, { forceWarm: true });
+  if (!cached) return null;
+
+  const names = scopedCollectionNames(collectionName);
+  let collectionIds: number[] | undefined;
+  if (names) {
+    collectionIds = Array.from(resolveCollectionIds(db, names).values());
+    if (collectionIds.length === 0) return embeddings.map(() => []);
+  }
+
+  const scanTargets: VecScanTarget[] = collectionIds
+    ? collectionIds.map(collectionId => ({ collectionId }))
+    : [{}];
+  const initK = Math.max(1, Math.min(SQLITE_VEC_MAX_K, limit * 3));
+  const queryTargetK: number[][] = scanTargets.map(() => embeddings.map(() => initK));
+  const queryTargetMatches: VecCacheMatch[][][] = scanTargets.map(() => new Array(embeddings.length));
+
+  // Initial pass: stream the packed matrix once per target across all Q embeddings.
+  for (let ti = 0; ti < scanTargets.length; ti++) {
+    const batchMatches = await cached.scanBatch(embeddings, initK, scanTargets[ti]!.collectionId);
+    signal?.throwIfAborted();
+    for (let qi = 0; qi < embeddings.length; qi++) {
+      queryTargetMatches[ti]![qi] = batchMatches[qi] ?? [];
+    }
+  }
+
+  while (true) {
+    if (db.inTransaction) return null;
+    const attempt = db.transaction((): { kind: "done"; results: SearchResult[][] } | { kind: "widen"; pairs: [number, number][] } | { kind: "fallback" } => {
+      if (!hasVectorIndex(db)) return { kind: "done", results: embeddings.map(() => []) };
+      assertRemoteEmbeddingBoundary(db, model, collectionName, undefined);
+      if (!snapshotsEqual(readVecSnapshot(db), cached.snapshot)) return { kind: "fallback" };
+      if (names) {
+        const currentIds = Array.from(resolveCollectionIds(db, names).values());
+        if (
+          currentIds.length !== collectionIds!.length ||
+          currentIds.some((id, idx) => id !== collectionIds![idx])
+        ) {
+          return { kind: "fallback" };
+        }
+      }
+
+      const resolve = vecDocumentResolver(db);
+      const perQueryDocs: VecDocumentMatch[][] = embeddings.map(() => []);
+      const widen: [number, number][] = [];
+
+      for (let ti = 0; ti < scanTargets.length; ti++) {
+        for (let qi = 0; qi < embeddings.length; qi++) {
+          const matches = queryTargetMatches[ti]![qi]!;
+          const vecK = queryTargetK[ti]![qi]!;
+          const docs = resolve(matches);
+          if (docs.length < limit && matches.length >= vecK && vecK < SQLITE_VEC_MAX_K) {
+            widen.push([ti, qi]);
+          } else {
+            perQueryDocs[qi]!.push(...docs);
+          }
+        }
+      }
+      if (widen.length > 0) return { kind: "widen", pairs: widen };
+
+      // Share a single prepared statement and body cache across all query
+      // result lists inside this atomic snapshot transaction.
+      const bodyOf = db.prepare(`SELECT ${cappedBodySql("doc")} AS doc FROM content WHERE hash = ?`);
+      const bodyCache = new Map<string, string | null>();
+      const results = perQueryDocs.map(docs =>
+        docs
+          .sort((a, b) => a.distance - b.distance || compareFilepaths(a, b))
+          .slice(0, limit)
+          .flatMap((row): SearchResult[] => {
+            let body = bodyCache.get(row.hash);
+            if (body === undefined) {
+              const content = bodyOf.get(row.hash) as { doc: string } | null | undefined;
+              body = content?.doc ?? null;
+              bodyCache.set(row.hash, body);
+            }
+            if (body === null) return [];
+            const col = row.filepath.split("//")[1]?.split("/")[0] || "";
+            return [{
+              filepath: row.filepath,
+              displayPath: row.display_path,
+              title: row.title,
+              hash: row.hash,
+              docid: getDocid(row.hash),
+              collectionName: col,
+              modifiedAt: "",
+              bodyLength: body.length,
+              body,
+              context: getContextForFile(db, row.filepath),
+              metadata: parseMetadataJson(row.metadata_json),
+              score: 1 - row.distance,
+              source: "vec" as const,
+              chunkPos: row.pos,
+            }];
+          })
+      );
+      return { kind: "done", results };
+    })();
+
+    if (attempt.kind === "done") return attempt.results;
+    if (attempt.kind === "fallback") return null;
+
+    for (const [ti, qi] of attempt.pairs) {
+      queryTargetK[ti]![qi] = Math.max(1, Math.min(SQLITE_VEC_MAX_K, queryTargetK[ti]![qi]! * 2));
+      queryTargetMatches[ti]![qi] = await cached.scan(
+        embeddings[qi]!,
+        queryTargetK[ti]![qi]!,
+        scanTargets[ti]!.collectionId,
+      );
+      signal?.throwIfAborted();
+    }
+  }
 }
 
 /** Synchronous reads only; called inside the post-embedding read transaction. */
@@ -5769,6 +6050,7 @@ function clearEmbeddingsWithIndexLockHeld(db: Database, collection?: string): vo
       db.exec(`DELETE FROM content_vectors`);
       dropVectorIndex(db);
     }).immediate();
+    invalidateVecCache(db);
     return;
   }
 
@@ -5804,6 +6086,7 @@ function clearEmbeddingsWithIndexLockHeld(db: Database, collection?: string): vo
       .get() as { n: number };
     if (remaining.n === 0) dropVectorIndex(db);
   }).immediate());
+  invalidateVecCache(db);
 }
 
 /** Partition rows written per commit by copyVectorsToNewCollections. */
@@ -5851,9 +6134,13 @@ export function copyVectorsToNewCollections(db: Database, collection?: string): 
         deleteChunks.run(hash);
       }
     };
-    for (let start = 0; start < missing.length; start += VECTOR_COPY_BATCH_ROWS) {
-      const batch = missing.slice(start, start + VECTOR_COPY_BATCH_ROWS);
-      db.transaction(() => copyBatch(batch)).immediate();
+    try {
+      for (let start = 0; start < missing.length; start += VECTOR_COPY_BATCH_ROWS) {
+        const batch = missing.slice(start, start + VECTOR_COPY_BATCH_ROWS);
+        db.transaction(() => copyBatch(batch)).immediate();
+      }
+    } finally {
+      if (copied > 0 || queued.size > 0) invalidateVecCache(db);
     }
     return { copied, queued: queued.size };
   });
@@ -5884,22 +6171,29 @@ export function insertEmbedding(
         upsertPartitionVector(db, hash, seq, allocateCollectionId(db, collection), embedding);
       }
     })();
+    invalidateVecCache(db);
   });
 }
 
 function removeIncompleteEmbeddings(db: Database, expectedChunksByHash: Map<string, number>, model: string): number {
   return withLazyContentVectorMigration(db, () => {
     let removed = 0;
+    let mutated = false;
     const rowsStmt = db.prepare(`SELECT seq FROM content_vectors WHERE hash = ? AND model = ?`);
     const deleteContentStmt = db.prepare(`DELETE FROM content_vectors WHERE hash = ? AND model = ?`);
 
-    for (const [hash, expectedChunks] of expectedChunksByHash) {
-      const rows = rowsStmt.all(hash, model) as { seq: number }[];
-      if (rows.length === 0 || rows.length === expectedChunks) continue;
+    try {
+      for (const [hash, expectedChunks] of expectedChunksByHash) {
+        const rows = rowsStmt.all(hash, model) as { seq: number }[];
+        if (rows.length === 0 || rows.length === expectedChunks) continue;
 
-      deletePartitionRowsOfHash(db, hash);
-      deleteContentStmt.run(hash, model);
-      removed += rows.length;
+        mutated = true;
+        deletePartitionRowsOfHash(db, hash);
+        deleteContentStmt.run(hash, model);
+        removed += rows.length;
+      }
+    } finally {
+      if (mutated) invalidateVecCache(db);
     }
 
     return removed;
@@ -7044,15 +7338,31 @@ export async function hybridQuery(
     hooks?.onEmbedDone?.(Date.now() - embedStart);
     signal?.throwIfAborted();
 
-    // Run sqlite-vec lookups with pre-computed embeddings
+    // Run vector lookups (single-pass batch scan over vec-cache when >= 2 queries)
+    const validVecItems: { query: { text: string; queryType: "original" | "vec" | "hyde" }; embedding: number[] }[] = [];
     for (let i = 0; i < vecQueries.length; i++) {
       const embedding = embeddings[i]?.embedding;
-      if (!embedding) continue;
+      if (embedding) validVecItems.push({ query: vecQueries[i]!, embedding });
+    }
+    const batchedVecResults = !filter && isDefaultSearchVec(store.searchVec) && validVecItems.length >= 2
+      ? await searchVecBatchCached(
+          store.db,
+          validVecItems.map(item => item.embedding),
+          embedModel,
+          20,
+          collection,
+          signal,
+        )
+      : null;
 
-      const vecResults = await store.searchVec(
-        vecQueries[i]!.text, embedModel, 20, collection,
-        undefined, embedding, filter
-      );
+    for (let i = 0; i < validVecItems.length; i++) {
+      const item = validVecItems[i]!;
+      const vecResults = batchedVecResults
+        ? batchedVecResults[i]!
+        : await store.searchVec(
+            item.query.text, embedModel, 20, collection,
+            undefined, item.embedding, filter
+          );
       signal?.throwIfAborted();
       if (vecResults.length > 0) {
         for (const r of vecResults) docidMap.set(r.filepath, r.docid);
@@ -7062,8 +7372,8 @@ export async function hybridQuery(
         })));
         rankedListMeta.push({
           source: "vec",
-          queryType: vecQueries[i]!.queryType,
-          query: vecQueries[i]!.text,
+          queryType: item.query.queryType,
+          query: item.query.text,
         });
       }
     }
@@ -7462,14 +7772,30 @@ export async function structuredSearch(
       hooks?.onEmbedDone?.(Date.now() - embedStart);
       signal?.throwIfAborted();
 
+      const validVecSearches: { search: ExpandedQuery & { type: "vec" | "hyde" }; embedding: number[] }[] = [];
       for (let i = 0; i < vecSearches.length; i++) {
         const embedding = embeddings[i]?.embedding;
-        if (!embedding) continue;
+        if (embedding) validVecSearches.push({ search: vecSearches[i]!, embedding });
+      }
+      const batchedVecResults = !filter && isDefaultSearchVec(store.searchVec) && validVecSearches.length >= 2
+        ? await searchVecBatchCached(
+            store.db,
+            validVecSearches.map(item => item.embedding),
+            embedModel,
+            20,
+            collections,
+            signal,
+          )
+        : null;
 
-        const vecResults = await store.searchVec(
-          vecSearches[i]!.query, embedModel, 20, collections,
-          undefined, embedding, filter
-        );
+      for (let i = 0; i < validVecSearches.length; i++) {
+        const item = validVecSearches[i]!;
+        const vecResults = batchedVecResults
+          ? batchedVecResults[i]!
+          : await store.searchVec(
+              item.search.query, embedModel, 20, collections,
+              undefined, item.embedding, filter
+            );
         signal?.throwIfAborted();
         if (vecResults.length > 0) {
           for (const r of vecResults) docidMap.set(r.filepath, r.docid);
@@ -7479,8 +7805,8 @@ export async function structuredSearch(
           })));
           rankedListMeta.push({
             source: "vec",
-            queryType: vecSearches[i]!.type,
-            query: vecSearches[i]!.query,
+            queryType: item.search.type,
+            query: item.search.query,
           });
         }
       }
