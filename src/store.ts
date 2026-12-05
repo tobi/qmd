@@ -3126,7 +3126,7 @@ export function createStore(dbPath?: string): Store {
 
     // Search
     searchFTS: (query: string, limit?: number, collectionName?: string | readonly string[], filter?: MetadataFilter) => searchFTS(db, query, limit, collectionName, filter),
-    searchVec: (query: string, model: string, limit?: number, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], filter?: MetadataFilter) => searchVec(db, query, model, limit, collectionName, session, precomputedEmbedding, getLlm(store), filter),
+    searchVec: tagDefaultSearchVec((query: string, model: string, limit?: number, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], filter?: MetadataFilter) => searchVec(db, query, model, limit, collectionName, session, precomputedEmbedding, getLlm(store), filter)),
 
     // Query expansion & reranking
     expandQuery: (query: string, model?: string) => expandQuery(query, model ?? store.llm?.generateModelName ?? DEFAULT_QUERY_MODEL, db, store.llm),
@@ -4619,15 +4619,71 @@ export function getContextForPath(db: Database, collectionName: string, path: st
 }
 
 /**
+ * Formats global + collection path-prefix contexts for an already-resolved
+ * collection and relative path without touching SQLite.
+ */
+function formatCollectionContext(
+  globalCtx: string | undefined,
+  coll: NamedCollection | null,
+  relativePath: string,
+): string | null {
+  if (!coll) return null;
+  const contexts: string[] = [];
+  if (globalCtx) contexts.push(globalCtx);
+
+  if (coll.context) {
+    const normalizedPath = relativePath.startsWith("/") ? relativePath : `/${relativePath}`;
+    const matchingContexts: { prefix: string; context: string }[] = [];
+    for (const [prefix, context] of Object.entries(coll.context)) {
+      const normalizedPrefix = prefix.startsWith("/") ? prefix : `/${prefix}`;
+      if (normalizedPath.startsWith(normalizedPrefix)) {
+        matchingContexts.push({ prefix: normalizedPrefix, context });
+      }
+    }
+    matchingContexts.sort((a, b) => a.prefix.length - b.prefix.length);
+    for (const match of matchingContexts) {
+      contexts.push(match.context);
+    }
+  }
+  return contexts.length > 0 ? contexts.join('\n\n') : null;
+}
+
+/**
+ * Per-query context resolver for rows already known to be active in `documents`.
+ * Caches `global_context` and touched `store_collections` rows for the lifetime
+ * of one search call so N results do not issue 4*N redundant SQLite queries.
+ */
+function createActiveContextResolver(db: Database): (filepath: string) => string | null {
+  let globalCtxLoaded = false;
+  let globalCtx: string | undefined;
+  const collections = new Map<string, NamedCollection | null>();
+
+  return (filepath: string) => {
+    const parsed = filepath.startsWith("qmd://") ? parseVirtualPath(filepath) : null;
+    if (!parsed) return getContextForFile(db, filepath);
+
+    let coll = collections.get(parsed.collectionName);
+    if (coll === undefined) {
+      coll = getStoreCollection(db, parsed.collectionName);
+      collections.set(parsed.collectionName, coll);
+    }
+    if (!coll) return null;
+
+    if (!globalCtxLoaded) {
+      globalCtx = getStoreGlobalContext(db);
+      globalCtxLoaded = true;
+    }
+    return formatCollectionContext(globalCtx, coll, parsed.path);
+  };
+}
+
+/**
  * Get context for a file path (virtual or filesystem).
  * Resolves the collection and relative path from the DB store_collections table.
  */
 export function getContextForFile(db: Database, filepath: string): string | null {
   // Handle undefined or null filepath
   if (!filepath) return null;
-
-  // Get all collections from DB
-  const collections = getStoreCollections(db);
 
   // Parse virtual path format: qmd://collection/path
   let collectionName: string | null = null;
@@ -4638,7 +4694,8 @@ export function getContextForFile(db: Database, filepath: string): string | null
     collectionName = parsedVirtual.collectionName;
     relativePath = parsedVirtual.path;
   } else {
-    // Filesystem path: find which collection this absolute path belongs to
+    // Filesystem path: only scan all collections when we do not have a virtual URI.
+    const collections = getStoreCollections(db);
     for (const coll of collections) {
       // Skip collections with missing paths
       if (!coll || !coll.path) continue;
@@ -4670,39 +4727,7 @@ export function getContextForFile(db: Database, filepath: string): string | null
 
   if (!doc) return null;
 
-  // Collect ALL matching contexts (global + all path prefixes)
-  const contexts: string[] = [];
-
-  // Add global context if present
-  const globalCtx = getStoreGlobalContext(db);
-  if (globalCtx) {
-    contexts.push(globalCtx);
-  }
-
-  // Add all matching path contexts (from most general to most specific)
-  if (coll.context) {
-    const normalizedPath = relativePath.startsWith("/") ? relativePath : `/${relativePath}`;
-
-    // Collect all matching prefixes
-    const matchingContexts: { prefix: string; context: string }[] = [];
-    for (const [prefix, context] of Object.entries(coll.context)) {
-      const normalizedPrefix = prefix.startsWith("/") ? prefix : `/${prefix}`;
-      if (normalizedPath.startsWith(normalizedPrefix)) {
-        matchingContexts.push({ prefix: normalizedPrefix, context });
-      }
-    }
-
-    // Sort by prefix length (shortest/most general first)
-    matchingContexts.sort((a, b) => a.prefix.length - b.prefix.length);
-
-    // Add all matching contexts
-    for (const match of matchingContexts) {
-      contexts.push(match.context);
-    }
-  }
-
-  // Join all contexts with double newline
-  return contexts.length > 0 ? contexts.join('\n\n') : null;
+  return formatCollectionContext(getStoreGlobalContext(db), coll, relativePath);
 }
 
 /**
@@ -5338,20 +5363,19 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
       FROM documents_fts
       WHERE documents_fts MATCH ?
       ${scoped ? "" : `ORDER BY bm25_score ASC LIMIT ${limit}`}
-    )
-    SELECT
-      'qmd://' || d.collection || '/' || d.path as filepath,
-      d.collection || '/' || d.path as display_path,
-      d.title,
-      ${cappedBodySql("content.doc")} as body,
-      d.hash,
-      fm.bm25_score,
-      dm.metadata_json
-    FROM fts_matches fm
-    JOIN documents d ON d.id = fm.rowid
-    JOIN content ON content.hash = d.hash
-    LEFT JOIN document_metadata dm ON dm.document_id = d.id
-    WHERE d.active = 1
+    ),
+    top_docs AS (
+      SELECT
+        d.id,
+        'qmd://' || d.collection || '/' || d.path as filepath,
+        d.collection || '/' || d.path as display_path,
+        d.title,
+        d.hash,
+        fm.bm25_score${filter ? ",\n        dm.metadata_json" : ""}
+      FROM fts_matches fm
+      JOIN documents d ON d.id = fm.rowid
+      ${filter ? "LEFT JOIN document_metadata dm ON dm.document_id = d.id" : ""}
+      WHERE d.active = 1
   `;
 
   if (names) {
@@ -5369,10 +5393,29 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
 
   // bm25 lower is better; sort ascending. Ties go to the smaller filepath, so
   // the order the collections were named never decides which equal hit survives.
-  sql += ` ORDER BY fm.bm25_score ASC, filepath ASC LIMIT ?`;
+  // Defer joining `content` (and un-filtered `document_metadata`) until after
+  // ORDER BY ... LIMIT ? so SQLite only reads blobs for the top `limit` rows.
+  sql += `
+      ORDER BY fm.bm25_score ASC, filepath ASC
+      LIMIT ?
+    )
+    SELECT
+      td.filepath,
+      td.display_path,
+      td.title,
+      ${cappedBodySql("content.doc")} as body,
+      td.hash,
+      td.bm25_score,
+      ${filter ? "td.metadata_json" : "dm.metadata_json"}
+    FROM top_docs td
+    JOIN content ON content.hash = td.hash
+    ${filter ? "" : "LEFT JOIN document_metadata dm ON dm.document_id = td.id"}
+    ORDER BY td.bm25_score ASC, td.filepath ASC
+  `;
   params.push(limit);
 
   const rows = db.prepare(sql).all(...params) as { filepath: string; display_path: string; title: string; body: string; hash: string; bm25_score: number; metadata_json: string | null }[];
+  const resolveContext = rows.length > 0 ? createActiveContextResolver(db) : null;
   return rows.map(row => {
     const collectionName = row.filepath.split('//')[1]?.split('/')[0] || "";
     // Convert bm25 (negative, lower is better) into a stable [0..1) score where higher is better.
@@ -5390,7 +5433,7 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
       modifiedAt: "",  // Not available in FTS query
       bodyLength: row.body.length,
       body: row.body,
-      context: getContextForFile(db, row.filepath),
+      context: resolveContext!(row.filepath),
       metadata: parseMetadataJson(row.metadata_json),
       score,
       source: "fts" as const,
@@ -5576,6 +5619,16 @@ function nearestVecDocuments(
 /** Enforce remote spaces in KNN scope without changing local-to-local compatibility. */
 function assertRemoteEmbeddingBoundary(db: Database, model: string, collectionName?: string | readonly string[], filter?: MetadataFilter): void {
   if (!hasVectorIndex(db)) return;
+  if (!model.startsWith("remote-openai:")) {
+    // Fast index-only range check on idx_content_vectors_model_fingerprint:
+    // if no remote-openai:* row exists anywhere in content_vectors, no row in
+    // vector_rows can satisfy `cv.model GLOB 'remote-openai:*'`, avoiding a
+    // full scan over vector_rows + vec0 on every local vector query.
+    const anyRemote = withLazyContentVectorMigration(db, () => db.prepare(
+      `SELECT 1 FROM content_vectors WHERE model >= 'remote-openai:' AND model < 'remote-openai;' LIMIT 1`
+    ).get());
+    if (!anyRemote) return;
+  }
   const names = scopedCollectionNames(collectionName);
   const ids = names ? Array.from(resolveCollectionIds(db, names).values()) : undefined;
   if (ids?.length === 0) return;
@@ -5608,12 +5661,17 @@ function assertRemoteEmbeddingBoundary(db: Database, model: string, collectionNa
 }
 
 export async function searchVec(db: Database, query: string, model: string, limit: number = 20, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], llm?: LlamaCpp, filter?: MetadataFilter): Promise<SearchResult[]> {
-  if (!hasVectorIndex(db)) return [];
-  // No read transaction spans HTTP. Fail before paying for a query, then
-  // recheck after the await in the SAME snapshot as KNN and document resolution.
-  assertRemoteEmbeddingBoundary(db, model, collectionName, filter);
-  const embedding = precomputedEmbedding ?? await getEmbedding(query, model, true, session, llm);
-  if (!embedding) return [];
+  let embedding: number[] | null;
+  if (precomputedEmbedding !== undefined) {
+    embedding = precomputedEmbedding;
+  } else {
+    if (!hasVectorIndex(db)) return [];
+    // No read transaction spans HTTP. Fail before paying for a query, then
+    // recheck after the await in the SAME snapshot as KNN and document resolution.
+    assertRemoteEmbeddingBoundary(db, model, collectionName, filter);
+    embedding = await getEmbedding(query, model, true, session, llm);
+    if (!embedding) return [];
+  }
   session?.signal.throwIfAborted();
 
   return db.transaction(() => {
@@ -5652,6 +5710,7 @@ function searchVecSnapshot(db: Database, embedding: number[], limit: number, col
   // Bodies are capped at BODY_CAP_CHARS, as in searchFTS, so a large document cannot
   // put its whole text on the heap for each result.
   const bodyOf = db.prepare(`SELECT ${cappedBodySql("doc")} AS doc FROM content WHERE hash = ?`);
+  const resolveContext = createActiveContextResolver(db);
 
   // Each target yields its own nearest `limit` documents (or all it holds), so
   // merging them by distance gives the scope's exact nearest `limit`. Ties go
@@ -5676,7 +5735,7 @@ function searchVecSnapshot(db: Database, embedding: number[], limit: number, col
         modifiedAt: "",  // Not available in vec query
         bodyLength: body.length,
         body,
-        context: getContextForFile(db, row.filepath),
+        context: resolveContext(row.filepath),
         metadata: parseMetadataJson(row.metadata_json),
         score: 1 - row.distance,  // Cosine similarity = 1 - cosine distance
         source: "vec" as const,
@@ -7276,12 +7335,49 @@ export interface VectorSearchResult {
   metadata: DocumentMetadata;
 }
 
+const DEFAULT_SEARCH_VEC_TAG = Symbol("qmd.defaultSearchVec");
+
+type TaggedSearchVec = Store["searchVec"] & { [DEFAULT_SEARCH_VEC_TAG]?: true };
+
+function tagDefaultSearchVec(fn: Store["searchVec"]): Store["searchVec"] {
+  (fn as TaggedSearchVec)[DEFAULT_SEARCH_VEC_TAG] = true;
+  return fn;
+}
+
+function isDefaultSearchVec(fn: Store["searchVec"]): boolean {
+  return (fn as TaggedSearchVec)[DEFAULT_SEARCH_VEC_TAG] === true;
+}
+
+const MAX_QUERY_EMBED_BATCH_SIZE = 64;
+
+/**
+ * Embed query texts in order while staying within RemoteEmbedder.embedBatch's
+ * 64-input per-request limit (src/remote-embed.ts).
+ */
+async function embedQueryTextsBounded(
+  llm: Pick<LlamaCpp, "embedBatch">,
+  texts: readonly string[],
+): Promise<Awaited<ReturnType<LlamaCpp["embedBatch"]>>> {
+  if (texts.length <= MAX_QUERY_EMBED_BATCH_SIZE) {
+    return llm.embedBatch([...texts]);
+  }
+  const results: Awaited<ReturnType<LlamaCpp["embedBatch"]>> = new Array(texts.length).fill(null);
+  for (let start = 0; start < texts.length; start += MAX_QUERY_EMBED_BATCH_SIZE) {
+    const chunk = texts.slice(start, start + MAX_QUERY_EMBED_BATCH_SIZE);
+    const batch = await llm.embedBatch(chunk);
+    for (let i = 0; i < chunk.length; i++) {
+      results[start + i] = batch[i] ?? null;
+    }
+  }
+  return results;
+}
+
 /**
  * Vector-only semantic search with query expansion.
  *
  * Pipeline:
  * 1. expandQuery() → typed variants, filter to vec/hyde only (lex irrelevant here)
- * 2. searchVec() for original + vec/hyde variants (sequential — node-llama-cpp embed limitation)
+ * 2. Batch-embed original + vec/hyde variants via embedBatch() (chunked <=64) when using default searchVec, then run searchVec()
  * 3. Dedup by filepath (keep max score)
  * 4. Sort by score descending, filter by minScore, slice to limit
  */
@@ -7305,12 +7401,23 @@ export async function vectorSearchQuery(
   const vecExpanded = allExpanded.filter(q => q.type !== 'lex');
   options?.hooks?.onExpand?.(query, vecExpanded, Date.now() - expandStart);
 
-  // Run original + vec/hyde expanded through vector, sequentially — concurrent embed() hangs
-  const embedModel = getLlm(store).embedModelName;
+  // Batch embed original + vec/hyde variants when multiple queries and embedBatch is available,
+  // splitting into <=64-input chunks to respect RemoteEmbedder's batch limit.
+  const llm = getLlm(store);
+  const embedModel = llm.embedModelName;
   const queryTexts = [query, ...vecExpanded.map(q => q.query)];
+  let precomputedEmbeddings: ((number[] | undefined)[]) | undefined;
+  if (queryTexts.length > 1 && isDefaultSearchVec(store.searchVec) && typeof llm.embedBatch === "function") {
+    assertRemoteEmbeddingBoundary(store.db, embedModel, collection, filter);
+    const textsToEmbed = queryTexts.map(q => formatQueryForEmbedding(q, embedModel));
+    const embedded = await embedQueryTextsBounded(llm, textsToEmbed);
+    precomputedEmbeddings = embedded.map(e => e?.embedding);
+  }
   const allResults = new Map<string, VectorSearchResult>();
-  for (const q of queryTexts) {
-    const vecResults = await store.searchVec(q, embedModel, limit, collection, undefined, undefined, filter);
+  for (let i = 0; i < queryTexts.length; i++) {
+    const precomputed = precomputedEmbeddings ? precomputedEmbeddings[i] : undefined;
+    if (precomputedEmbeddings && !precomputed) continue;
+    const vecResults = await store.searchVec(queryTexts[i]!, embedModel, limit, collection, undefined, precomputed, filter);
     for (const r of vecResults) {
       const existing = allResults.get(r.filepath);
       if (!existing || r.score > existing.score) {
@@ -7320,7 +7427,7 @@ export async function vectorSearchQuery(
           title: r.title,
           body: r.body || "",
           score: r.score,
-          context: store.getContextForFile(r.filepath),
+          context: r.context !== undefined ? r.context : store.getContextForFile(r.filepath),
           docid: r.docid,
           metadata: r.metadata,
         });
