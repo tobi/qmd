@@ -217,6 +217,31 @@ describe("underscores and case behave the same on both paths", () => {
 // Negation still parses, and vec/hyde still accept hyphens
 // =============================================================================
 
+describe("a term with no letter or digit is skipped, not matched", () => {
+  /**
+   * `'` and `_` are kept by the sanitizer because they belong inside words
+   * (`don't`, `apply_secrets`). A term made only of them survived as the phrase
+   * "'", which the tokenizer turns into no token at all, and ANDed with the real
+   * words it made the whole query match nothing, with no error.
+   */
+  test("positive control: the words alone find the document", async () => {
+    const { store } = await createProbeStore();
+    expect(store.searchFTS("gateway scaffold", 10)).toHaveLength(1);
+  });
+
+  for (const stray of ["'", "_", "''", "__", "'_'"]) {
+    test(`lex "gateway ${stray} scaffold" still finds the document`, async () => {
+      const { store } = await createProbeStore();
+      expect(store.searchFTS(`gateway ${stray} scaffold`, 10)).toHaveLength(1);
+    });
+  }
+
+  test("a query made only of such terms searches nothing and does not throw", async () => {
+    const { store } = await createProbeStore();
+    expect(store.searchFTS("' _", 10)).toHaveLength(0);
+  });
+});
+
 describe("negation and semantic-query validation are unaffected", () => {
   test("a leading hyphen still negates, inside quotes and out", async () => {
     const { store } = await createProbeStore();
