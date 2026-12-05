@@ -68,6 +68,8 @@ import {
   generateEmbeddings,
   getHybridRrfWeights,
   _resetProductionModeForTesting,
+  getStructuredRrfWeights,
+  blendRrfAndRerankScore,
   hybridQuery,
   structuredSearch,
   searchVec,
@@ -2971,6 +2973,358 @@ describe("Reciprocal Rank Fusion", () => {
     expect(semanticWeights).toEqual([2.0, 1.0, 2.0]);
     expect(fixedOrder.findIndex(r => r.file === "original-vector.md"))
       .toBeLessThan(fixedOrder.findIndex(r => r.file === "lex-expansion-only.md"));
+  });
+
+  test("getStructuredRrfWeights boosts primary lex and primary vec equally", () => {
+    const meta: RankedListMeta[] = [
+      { source: "fts", queryType: "lex", query: "primary lex" },
+      { source: "fts", queryType: "lex", query: "extra lex" },
+      { source: "vec", queryType: "vec", query: "primary vec" },
+      { source: "vec", queryType: "hyde", query: "hyde passage" },
+      { source: "vec", queryType: "vec", query: "extra vec" },
+    ];
+    expect(getStructuredRrfWeights(meta)).toEqual([2.0, 1.0, 2.0, 1.0, 1.0]);
+
+    // When only hyde lists exist on the vector side, boost the first hyde list.
+    expect(getStructuredRrfWeights([
+      { source: "fts", queryType: "lex", query: "primary lex" },
+      { source: "vec", queryType: "hyde", query: "hyde passage" },
+    ])).toEqual([2.0, 2.0]);
+  });
+
+  test("blendRrfAndRerankScore is strictly monotonic and lets high-confidence reranker overturn false-positive rank 1", () => {
+    // Strictly decreasing with rank at fixed rerankScore across 1..40.
+    let prev = Infinity;
+    for (let rank = 1; rank <= 40; rank++) {
+      const { blendedScore } = blendRrfAndRerankScore(rank, 1 / (60 + rank), 1 / 61, 0.7);
+      expect(blendedScore).toBeLessThan(prev);
+      expect(blendedScore).toBeGreaterThanOrEqual(0);
+      expect(blendedScore).toBeLessThanOrEqual(1);
+      prev = blendedScore;
+    }
+
+    // High-confidence rank-2 hit cleanly overtakes weak false-positive rank 1.
+    const weakRank1 = blendRrfAndRerankScore(1, 0.1, 0.1, 0.15).blendedScore;
+    const strongRank2 = blendRrfAndRerankScore(2, 0.08, 0.1, 0.95).blendedScore;
+    expect(strongRank2).toBeGreaterThan(weakRank1);
+
+    // Confident rank 1 stays protected against tiny reranker jitter at rank 2.
+    const confidentRank1 = blendRrfAndRerankScore(1, 0.1, 0.1, 0.88).blendedScore;
+    const slightlyHigherRank2 = blendRrfAndRerankScore(2, 0.07, 0.1, 0.90).blendedScore;
+    expect(confidentRank1).toBeGreaterThan(slightlyHigherRank2);
+  });
+
+  test("formatQueryForEmbedding preserves byte-identical defaults and injects intent when provided", () => {
+    const qwenUri = "hf:Qwen/Qwen3-Embedding-8B-GGUF/Qwen3-Embedding-8B-Q8_0.gguf";
+    expect(formatQueryForEmbedding("network splits", qwenUri)).toBe(
+      "Instruct: Retrieve relevant documents for the given query\nQuery: network splits",
+    );
+    expect(formatQueryForEmbedding("network splits", qwenUri, "   ")).toBe(
+      "Instruct: Retrieve relevant documents for the given query\nQuery: network splits",
+    );
+    expect(formatQueryForEmbedding("network splits", qwenUri, "network failure handling")).toBe(
+      "Instruct: Retrieve relevant documents for the given query. Domain context: network failure handling\nQuery: network splits",
+    );
+    expect(formatQueryForEmbedding("network splits", "remote-openai:text-embedding-3-small", "distributed systems")).toBe(
+      "network splits (distributed systems)",
+    );
+  });
+
+  test("structuredSearch anchors chunk selection on real chunkDocument start offsets and avoids contradictory prior section headers", async () => {
+    const store = await createTestStore();
+    const embedModel = "hf:Qwen/Qwen3-Embedding-8B-GGUF/Qwen3-Embedding-8B-Q8_0.gguf";
+    const intro = "# Systems Architecture\n\n## Billing Ledger\n\n" +
+      "General overview sentence about invoices and ledger rows.\n".repeat(70);
+    const targetHeading = "## Network Partition Recovery\n\n";
+    const targetSection = "When communication links sever between replicas, quorum fencing prevents split-brain writes.\n" +
+      "Additional operational notes on cluster recovery.\n".repeat(45);
+    const body = intro + targetHeading + targetSection;
+    const realChunks = chunkDocument(body);
+    expect(realChunks.length).toBeGreaterThanOrEqual(2);
+    // Use the exact start offset chunkDocument produces for chunk 1 (which falls inside chunk 0's 540-char overlap tail).
+    const chunk1Pos = realChunks[1]!.pos;
+
+    let capturedRerankDocs: { file: string; text: string }[] = [];
+    const embedBatchSpy = vi.fn(async (texts: string[]) => texts.map(() => ({ embedding: [1, 0, 0], model: embedModel })));
+    store.db.exec(`CREATE TABLE ${VEC_TABLE} (collection_id INTEGER, embedding BLOB)`);
+    Object.assign(store, { llm: { embedModelName: embedModel, embedBatch: embedBatchSpy } });
+    store.searchVec = vi.fn(async (): Promise<SearchResult[]> => [{
+      filepath: "qmd://docs/systems.md",
+      displayPath: "docs/systems.md",
+      title: "Systems Architecture",
+      hash: "abc123",
+      docid: "abc123",
+      collectionName: "docs",
+      modifiedAt: "",
+      bodyLength: body.length,
+      body,
+      context: null,
+      metadata: {},
+      score: 0.91,
+      source: "vec",
+      chunkPos: chunk1Pos,
+    }]);
+    store.rerank = vi.fn(async (_q: string, docs: { file: string; text: string }[]) => {
+      capturedRerankDocs = docs;
+      return docs.map(d => ({ file: d.file, score: 0.95 }));
+    });
+
+    try {
+      // Purely semantic query with zero literal overlap in the target section.
+      const results = await structuredSearch(
+        store,
+        [{ type: "vec", query: "brain disconnect" }],
+        { intent: "outage resilience", limit: 5 },
+      );
+      expect(results).toHaveLength(1);
+      expect(embedBatchSpy.mock.calls[0]![0]![0]).toContain("outage resilience");
+      expect(results[0]!.bestChunkPos).toBe(chunk1Pos);
+      expect(results[0]!.bestChunk).toContain("quorum fencing");
+      expect(capturedRerankDocs).toHaveLength(1);
+      expect(capturedRerankDocs[0]!.text).toContain("Title: Systems Architecture");
+      expect(capturedRerankDocs[0]!.text).toContain("Network Partition Recovery");
+      expect(capturedRerankDocs[0]!.text).not.toContain("Section: Billing Ledger");
+      expect(capturedRerankDocs[0]!.text.length).toBeLessThanOrEqual(1700);
+
+      // Untrimmed short trailing chunk (<= 1500 chars) containing its own heading after the 540-char overlap
+      // must also skip prepending the unrelated earlier section header.
+      const shortTailBody = intro + targetHeading + "Quorum fencing prevents split-brain writes during outages.\n";
+      const shortChunks = chunkDocument(shortTailBody);
+      expect(shortChunks.length).toBeGreaterThanOrEqual(2);
+      const tailChunk = shortChunks[shortChunks.length - 1]!;
+      expect(tailChunk.text.length).toBeLessThanOrEqual(1500);
+      store.searchVec = vi.fn(async (): Promise<SearchResult[]> => [{
+        filepath: "qmd://docs/short-tail.md",
+        displayPath: "docs/short-tail.md",
+        title: "Systems Architecture",
+        hash: "def456",
+        docid: "def456",
+        collectionName: "docs",
+        modifiedAt: "",
+        bodyLength: shortTailBody.length,
+        body: shortTailBody,
+        context: null,
+        metadata: {},
+        score: 0.91,
+        source: "vec",
+        chunkPos: tailChunk.pos,
+      }]);
+      await structuredSearch(store, [{ type: "vec", query: "brain disconnect" }], { limit: 5 });
+      expect(capturedRerankDocs[0]!.text).toContain("Network Partition Recovery");
+      expect(capturedRerankDocs[0]!.text).not.toContain("Section: Billing Ledger");
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("structuredSearch retains lexical and vecChunkPos anchors inside >1500-char unwrapped paragraphs", async () => {
+    const store = await createTestStore();
+    try {
+      const now = new Date().toISOString();
+      store.db.exec(`CREATE TABLE ${VEC_TABLE} (collection_id INTEGER, embedding BLOB)`);
+      const longPara = `${"filler word ".repeat(160)}TARGET_ANCHOR_PHRASE ${"trailing text ".repeat(30)}`;
+      const body = `# Long Unwrapped Doc\n${longPara}`;
+      const anchorPos = body.indexOf("TARGET_ANCHOR_PHRASE");
+      expect(anchorPos).toBeGreaterThan(1600);
+
+      insertContent(store.db, "long-para-hash", body, now);
+      insertDocument(store.db, "docs", "long.md", "Long Unwrapped Doc", "long-para-hash", now, now);
+
+      const capturedRerankTexts: string[] = [];
+      Object.assign(store, {
+        llm: {
+          embedModelName: "local-test-embed",
+          embedBatch: vi.fn(async (texts: string[]) => texts.map(() => ({ embedding: [1, 0, 0, 0], model: "local-test-embed" }))),
+        },
+      });
+      store.rerank = vi.fn(async (_q: string, docs: { file: string; text: string }[]) => {
+        capturedRerankTexts.push(...docs.map(d => d.text));
+        return docs.map(d => ({ file: d.file, score: 0.95 }));
+      });
+      store.searchVec = vi.fn(async (): Promise<SearchResult[]> => [{
+        filepath: "qmd://docs/long.md",
+        displayPath: "docs/long.md",
+        title: "Long Unwrapped Doc",
+        hash: "long-para-hash",
+        docid: "long-p",
+        collectionName: "docs",
+        modifiedAt: now,
+        bodyLength: body.length,
+        body,
+        context: null,
+        metadata: {},
+        score: 0.92,
+        source: "vec",
+        chunkPos: anchorPos,
+      }]);
+
+      // Case 1: Lexical match past char 1,500 inside an unwrapped paragraph.
+      await structuredSearch(store, [{ type: "lex", query: "TARGET_ANCHOR_PHRASE" }], { limit: 5 });
+      expect(capturedRerankTexts.at(-1)).toContain("TARGET_ANCHOR_PHRASE");
+
+      // Case 2: Pure vector match anchored by vecChunkPos past char 1,500 inside the unwrapped paragraph.
+      capturedRerankTexts.length = 0;
+      await structuredSearch(store, [{ type: "vec", query: "semantic concept with zero lexical overlap" }], { limit: 5 });
+      expect(capturedRerankTexts.at(-1)).toContain("TARGET_ANCHOR_PHRASE");
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("structuredSearch preserves symbolic identifiers (C++, C#, .NET) and anchors long unwrapped lines on the densest query-term cluster", async () => {
+    const store = await createTestStore();
+    try {
+      const now = new Date().toISOString();
+      store.db.exec(`CREATE TABLE ${VEC_TABLE} (collection_id INTEGER, embedding BLOB)`);
+
+      // Case 1: Symbolic identifier `C++` must distinguish the later C++ memory
+      // section from an earlier Java memory section across chunks.
+      const symbolicBody = [
+        "# Runtime Guide",
+        "",
+        "## Java Memory",
+        "Java memory management uses garbage collection.",
+        "filler line ".repeat(350),
+        "",
+        "## C++ Memory",
+        "C++ memory management uses RAII and smart pointers.",
+      ].join("\n");
+      insertContent(store.db, "sym-hash", symbolicBody, now);
+      insertDocument(store.db, "docs", "runtimes.md", "Runtime Guide", "sym-hash", now, now);
+
+      // Case 2: Unwrapped >1,500-char paragraph with incidental `database` near start
+      // and the real `database replication` cluster near char 2,000.
+      const clusterBody =
+        `An incidental database note appears early. ${"background filler text ".repeat(90)}The database replication protocol uses quorum writes.`;
+      expect(clusterBody.length).toBeGreaterThan(2000);
+      insertContent(store.db, "cluster-hash", clusterBody, now);
+      insertDocument(store.db, "docs", "replication.md", "Replication Guide", "cluster-hash", now, now);
+
+      const captured: Record<string, string> = {};
+      Object.assign(store, {
+        llm: {
+          embedModelName: "local-test-embed",
+          embedBatch: vi.fn(async (texts: string[]) => texts.map(() => ({ embedding: [1, 0, 0, 0], model: "local-test-embed" }))),
+        },
+      });
+      store.rerank = vi.fn(async (_q: string, docs: { file: string; text: string }[]) => {
+        for (const d of docs) captured[d.file] = d.text;
+        return docs.map(d => ({ file: d.file, score: 0.9 }));
+      });
+      store.searchVec = vi.fn(async (q: string): Promise<SearchResult[]> => {
+        if (q.includes("C++")) {
+          return [{
+            filepath: "qmd://docs/runtimes.md",
+            displayPath: "docs/runtimes.md",
+            title: "Runtime Guide",
+            hash: "sym-hash",
+            docid: "sym-h1",
+            collectionName: "docs",
+            modifiedAt: now,
+            bodyLength: symbolicBody.length,
+            body: symbolicBody,
+            context: null,
+            metadata: {},
+            score: 0.9,
+            source: "vec",
+          }];
+        }
+        return [{
+          filepath: "qmd://docs/replication.md",
+          displayPath: "docs/replication.md",
+          title: "Replication Guide",
+          hash: "cluster-hash",
+          docid: "clu-h1",
+          collectionName: "docs",
+          modifiedAt: now,
+          bodyLength: clusterBody.length,
+          body: clusterBody,
+          context: null,
+          metadata: {},
+          score: 0.9,
+          source: "vec",
+        }];
+      });
+
+      await structuredSearch(store, [{ type: "vec", query: "C++ memory" }], { limit: 5 });
+      expect(captured["qmd://docs/runtimes.md"]).toContain("C++");
+      expect(captured["qmd://docs/runtimes.md"]).toContain("RAII");
+
+      // Case 1b: Ellipsis before quotes/parens (`..."C++"`) must strip all outer punctuation.
+      delete captured["qmd://docs/runtimes.md"];
+      await structuredSearch(store, [{ type: "vec", query: '..."C++" ...(memory)' }], { limit: 5 });
+      expect(captured["qmd://docs/runtimes.md"]).toContain("C++");
+      expect(captured["qmd://docs/runtimes.md"]).toContain("RAII");
+
+      await structuredSearch(store, [{ type: "vec", query: "database replication" }], { limit: 5 });
+      expect(captured["qmd://docs/replication.md"]).toContain("database replication");
+      expect(captured["qmd://docs/replication.md"]).toContain("quorum writes");
+
+      // Case 3: Exact integer weights prevent float drift from preferring a loose cluster
+      // (`zebra ... quorum raft`) over an earlier tight cluster (`quorum raft zebra`).
+      const floatBody =
+        `quorum raft zebra TIGHT_CLUSTER_WIN. ${"neutral filler words ".repeat(80)}zebra ${"padding text block ".repeat(58)}quorum raft LOOSE_CLUSTER_LOSS.`;
+      insertContent(store.db, "float-hash", floatBody, now);
+      insertDocument(store.db, "docs", "float.md", "Float Drift", "float-hash", now, now);
+
+      // Case 4: Nested expansion match (`nat` inside `internationalization`) must not shrink
+      // clusterEnd and slice the enclosing primary term at the 1,500-char boundary.
+      const nestedBody =
+        `${"a".repeat(130)}alpha ${"m".repeat(1354)}internationalization ${"z".repeat(400)}`;
+      insertContent(store.db, "nested-hash", nestedBody, now);
+      insertDocument(store.db, "docs", "nested.md", "Nested End", "nested-hash", now, now);
+
+      store.searchVec = vi.fn(async (q: string): Promise<SearchResult[]> => {
+        if (q.includes("zebra") || q.includes("quorum")) {
+          return [{
+            filepath: "qmd://docs/float.md",
+            displayPath: "docs/float.md",
+            title: "Float Drift",
+            hash: "float-hash",
+            docid: "flt-h1",
+            collectionName: "docs",
+            modifiedAt: now,
+            bodyLength: floatBody.length,
+            body: floatBody,
+            context: null,
+            metadata: {},
+            score: 0.9,
+            source: "vec",
+          }];
+        }
+        return [{
+          filepath: "qmd://docs/nested.md",
+          displayPath: "docs/nested.md",
+          title: "Nested End",
+          hash: "nested-hash",
+          docid: "nst-h1",
+          collectionName: "docs",
+          modifiedAt: now,
+          bodyLength: nestedBody.length,
+          body: nestedBody,
+          context: null,
+          metadata: {},
+          score: 0.9,
+          source: "vec",
+        }];
+      });
+
+      await structuredSearch(
+        store,
+        [{ type: "vec", query: "zebra" }, { type: "vec", query: "quorum raft" }],
+        { limit: 5 },
+      );
+      expect(captured["qmd://docs/float.md"]).toContain("TIGHT_CLUSTER_WIN");
+
+      await structuredSearch(
+        store,
+        [{ type: "vec", query: "alpha internationalization" }, { type: "vec", query: "nat" }],
+        { limit: 5 },
+      );
+      expect(captured["qmd://docs/nested.md"]).toContain("internationalization");
+    } finally {
+      await cleanupTestDb(store);
+    }
   });
 
   test("RRF adds top-rank bonus", () => {

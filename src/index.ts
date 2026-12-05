@@ -247,7 +247,7 @@ export interface SearchOptions {
   query?: string;
   /** Pre-expanded queries (from expandQuery) — skips auto-expansion */
   queries?: ExpandedQuery[];
-  /** Domain intent hint — steers reranking and snippet/chunk selection */
+  /** Domain intent hint — steers embeddings, reranking, and snippet/chunk selection */
   intent?: string;
   /** Rerank results using LLM (default: true) */
   rerank?: boolean;
@@ -259,7 +259,7 @@ export interface SearchOptions {
   filter?: MetadataFilter;
   /** Max results (default: 10) */
   limit?: number;
-  /** Max candidates to rerank (default: 40) */
+  /** Max candidates to rerank (default: adaptive min(40, max(limit*2, 20)) when reranking; max(40, limit) when rerank: false) */
   candidateLimit?: number;
   /** Minimum score threshold */
   minScore?: number;
@@ -288,6 +288,8 @@ export interface VectorSearchOptions {
   collection?: string | string[];
   /** Metadata filter — every returned result satisfies it */
   filter?: MetadataFilter;
+  /** Optional domain intent hint to steer dense query embeddings */
+  intent?: string;
 }
 
 /**
@@ -812,7 +814,7 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
     searchVector: (q, opts) => admit("searchVector", async () => {
       const filter = opts?.filter === undefined ? undefined : parseMetadataFilter(opts.filter);
       return withLLMSessionForLlm(llm, session =>
-        internal.searchVec(q, llm.embedModelName, opts?.limit, opts?.collection, session, undefined, filter),
+        internal.searchVec(q, llm.embedModelName, opts?.limit, opts?.collection, session, undefined, filter, opts?.intent),
         { signal: opts?.signal, name: "searchVector" });
     }),
     expandQuery: (q) => admit("expandQuery", async () => internal.expandQuery(q)),
