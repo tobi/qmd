@@ -5,6 +5,7 @@
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
+- Show fully embedded, partially embedded, and unstarted files separately in `qmd status` (#915).
 
 ## [2.9.0] - 2026-11-17
 

@@ -2615,6 +2615,13 @@ function withLazyContentVectorMigration<T>(db: Database, operation: () => T): T 
   }
 }
 
+const EMBEDDING_CHUNK_COUNTS_SQL = `
+  SELECT hash, COUNT(*) AS chunk_count, MAX(total_chunks) AS expected_chunks
+  FROM content_vectors
+  WHERE model = ? AND embed_fingerprint = ?
+  GROUP BY hash, model, embed_fingerprint
+`;
+
 function getPendingEmbeddingDocs(db: Database, collection?: string, model: string = DEFAULT_EMBED_MODEL): PendingEmbeddingDoc[] {
   const collectionFilter = collection ? `AND d.collection = ?` : ``;
   const fingerprint = getEmbeddingFingerprint(model);
@@ -2623,12 +2630,7 @@ function getPendingEmbeddingDocs(db: Database, collection?: string, model: strin
       SELECT d.hash, MIN(d.path) as path, length(CAST(c.doc AS BLOB)) as bytes
       FROM documents d
       JOIN content c ON d.hash = c.hash
-      LEFT JOIN (
-        SELECT hash, model, COUNT(*) AS chunk_count, MAX(total_chunks) AS expected_chunks
-        FROM content_vectors
-        WHERE model = ? AND embed_fingerprint = ?
-        GROUP BY hash, model, embed_fingerprint
-      ) v ON d.hash = v.hash
+      LEFT JOIN (${EMBEDDING_CHUNK_COUNTS_SQL}) v ON d.hash = v.hash
       WHERE d.active = 1
         AND (v.hash IS NULL OR v.chunk_count < v.expected_chunks)
         ${collectionFilter}
@@ -3421,6 +3423,27 @@ export function getEmbeddingVectorSamples(db: Database, model: string, fingerpri
   `).all<EmbeddingVectorSample>(model, fingerprint, sampleSize);
 }
 
+type EmbeddingCoverage = {
+  total: number;
+  complete: number;
+  partial: number;
+  unstarted: number;
+};
+
+/** Count active files by coverage for the current model and fingerprint. */
+export function getEmbeddingCoverage(db: Database, model: string): EmbeddingCoverage {
+  const fingerprint = getEmbeddingFingerprint(model);
+  return withLazyContentVectorMigration(db, () => db.prepare(`
+    SELECT COUNT(*) AS total,
+      COUNT(*) FILTER (WHERE v.chunk_count >= v.expected_chunks) AS complete,
+      COUNT(*) FILTER (WHERE v.chunk_count < v.expected_chunks) AS partial,
+      COUNT(*) FILTER (WHERE v.hash IS NULL) AS unstarted
+    FROM documents d
+    LEFT JOIN (${EMBEDDING_CHUNK_COUNTS_SQL}) v ON d.hash = v.hash
+    WHERE d.active = 1
+  `).get<EmbeddingCoverage>(model, fingerprint)!);
+}
+
 export function getHashesNeedingEmbedding(db: Database, collection?: string, model: string = DEFAULT_EMBED_MODEL): number {
   const collectionFilter = collection ? `AND d.collection = ?` : ``;
   const fingerprint = getEmbeddingFingerprint(model);
@@ -3428,12 +3451,7 @@ export function getHashesNeedingEmbedding(db: Database, collection?: string, mod
     const stmt = db.prepare(`
       SELECT COUNT(DISTINCT d.hash) as count
       FROM documents d
-      LEFT JOIN (
-        SELECT hash, model, COUNT(*) AS chunk_count, MAX(total_chunks) AS expected_chunks
-        FROM content_vectors
-        WHERE model = ? AND embed_fingerprint = ?
-        GROUP BY hash, model, embed_fingerprint
-      ) v ON d.hash = v.hash
+      LEFT JOIN (${EMBEDDING_CHUNK_COUNTS_SQL}) v ON d.hash = v.hash
       WHERE d.active = 1
         AND (v.hash IS NULL OR v.chunk_count < v.expected_chunks)
         ${collectionFilter}
@@ -5709,12 +5727,7 @@ export function getHashesForEmbedding(db: Database, model: string = DEFAULT_EMBE
     SELECT d.hash, ${cappedBodySql("c.doc")} as body, MIN(d.path) as path
     FROM documents d
     JOIN content c ON d.hash = c.hash
-    LEFT JOIN (
-      SELECT hash, model, COUNT(*) AS chunk_count, MAX(total_chunks) AS expected_chunks
-      FROM content_vectors
-      WHERE model = ? AND embed_fingerprint = ?
-      GROUP BY hash, model, embed_fingerprint
-    ) v ON d.hash = v.hash
+    LEFT JOIN (${EMBEDDING_CHUNK_COUNTS_SQL}) v ON d.hash = v.hash
     WHERE d.active = 1
       AND (v.hash IS NULL OR v.chunk_count < v.expected_chunks)
     GROUP BY d.hash

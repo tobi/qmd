@@ -45,6 +45,7 @@ import {
   resolveCommaListName,
   matchFilesByGlob,
   getHashesNeedingEmbedding,
+  getEmbeddingCoverage,
   getEmbeddingVectorSamples,
   clearAllEmbeddings,
   insertEmbedding,
@@ -576,10 +577,9 @@ async function showStatus(): Promise<void> {
   const collections = listCollections(db);
 
   // Overall stats
-  const totalDocs = db.prepare(`SELECT COUNT(*) as count FROM documents WHERE active = 1`).get() as { count: number };
   const vectorCount = db.prepare(`SELECT COUNT(*) as count FROM content_vectors`).get() as { count: number };
   const statusEmbedModel = resolveEmbedModelForCli();
-  const needsEmbedding = getHashesNeedingEmbedding(db, undefined, statusEmbedModel);
+  const { total, complete, partial, unstarted } = getEmbeddingCoverage(db, statusEmbedModel);
 
   // Most recent update across all collections
   const mostRecent = db.prepare(`SELECT MAX(modified_at) as latest FROM documents WHERE active = 1`).get() as { latest: string | null };
@@ -605,14 +605,18 @@ async function showStatus(): Promise<void> {
   const orphanedVectors = countOrphanedVectors(db);
 
   console.log(`${c.bold}Documents${c.reset}`);
-  console.log(`  Total:    ${totalDocs.count} files indexed`);
-  console.log(`  Vectors:  ${vectorCount.count} embedded`);
+  console.log(`  Total:    ${total} files indexed`);
+  console.log(`  Vectors:  ${vectorCount.count} embedding ${vectorCount.count === 1 ? "chunk" : "chunks"}`);
   if (orphanedVectors > 0) {
     const pct = vectorCount.count > 0 ? Math.round((orphanedVectors / vectorCount.count) * 100) : 0;
     console.log(`  ${c.yellow}Orphaned: ${orphanedVectors} embedding chunks (${pct}%)${c.reset} — run 'qmd cleanup'`);
   }
-  if (needsEmbedding > 0) {
-    console.log(`  ${c.yellow}Pending:  ${needsEmbedding} need embedding${c.reset} (run 'qmd embed')`);
+  console.log(`  Embedded: ${complete} ${complete === 1 ? "file" : "files"} fully embedded`);
+  if (partial > 0) {
+    console.log(`  ${c.yellow}Partial:  ${partial} ${partial === 1 ? "file" : "files"} partially embedded${c.reset} (will restart from the first chunk on next 'qmd embed')`);
+  }
+  if (unstarted > 0) {
+    console.log(`  ${c.yellow}Pending:  ${unstarted} ${unstarted === 1 ? "file" : "files"} not started${c.reset} (run 'qmd embed')`);
   }
   const metadataKeyCount = countMetadataKeys(db);
   if (metadataKeyCount > 0) {
