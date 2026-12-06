@@ -267,3 +267,102 @@ test("explicit remote selection skips pull/model discovery without weakening the
     if (previous === undefined) delete process.env.CI; else process.env.CI = previous;
   }
 });
+
+test("external http[s] decision endpoints default to keyless batch noul and support pair, choice, and openai-decisions", async () => {
+  const seen: Array<{ path: string; auth?: string; body: Record<string, unknown> }> = [];
+  const server = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    const body = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>;
+    seen.push({ path: request.url ?? "", auth: request.headers.authorization, body });
+    response.setHeader("Content-Type", "application/json");
+    if (Array.isArray(body.questions)) {
+      const qs = body.questions as Array<{ type: string; name: string; choices?: Array<{ value: string }> }>;
+      if (qs[0]?.type === "choice") {
+        response.end(JSON.stringify({
+          model: body.model,
+          answers: [{ name: "best", type: "choice", choice: "D01", probabilities: [{ value: "D00", probability: 0.12 }, { value: "D01", probability: 0.88 }] }],
+        }));
+      } else {
+        response.end(JSON.stringify({
+          model: body.model,
+          answers: qs.map(q => ({ name: q.name, type: "predicate", probability: q.name === "D01" || q.name === "relevant" ? 0.91 : 0.08 })),
+        }));
+      }
+      return;
+    }
+    const questions = body.questions as Record<string, { type: string }>;
+    if (questions.best?.type === "choice") {
+      response.end(JSON.stringify({
+        model: body.model,
+        answers: { best: { type: "choice", choice: "D01", probabilities: { D00: 0.15, D01: 0.85 } } },
+      }));
+      return;
+    }
+    response.end(JSON.stringify({
+      model: body.model,
+      answers: Object.fromEntries(
+        Object.keys(questions).map(key => [key, { type: "noul", noul: key === "D01" ? 0.93 : 0.07 }]),
+      ),
+    }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("No loopback port");
+  const base = `http://127.0.0.1:${address.port}/v1`;
+  cleanup.push(async () => {
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  });
+
+  const docs = [
+    { file: "a.md", title: "Garden", text: "Carrots and soil." },
+    { file: "b.md", title: "Stars", text: "Distant nebula and galaxies." },
+  ];
+
+  // 1. Keyless external /v1 base -> appends /decisions, defaults to batch noul (1 HTTP call for both docs)
+  const batchClient = new JevReranker(`${base}#LiquidAI/d1-3B`);
+  expect(batchClient.modelName).toMatch(/^remote-decision:[0-9a-f]{64}$/);
+  const batchRes = await batchClient.rerank("nebula", docs);
+  expect(seen).toHaveLength(1);
+  expect(seen[0]!.path).toBe("/v1/decisions");
+  expect(seen[0]!.auth).toBeUndefined();
+  expect(batchRes.results).toEqual([
+    { file: "b.md", index: 1, score: 0.93 },
+    { file: "a.md", index: 0, score: 0.07 },
+  ]);
+
+  // 2. Explicit /v1/decisions endpoint with choice style (preserves first-stage order D00, D01)
+  const choiceClient = new JevReranker(`${base}/decisions#LiquidAI/d1-3B`, { style: "choice" });
+  expect(choiceClient.modelName).not.toBe(batchClient.modelName);
+  const choiceRes = await choiceClient.rerank("nebula", docs);
+  expect(seen).toHaveLength(2);
+  expect(seen[1]!.path).toBe("/v1/decisions");
+  expect(choiceRes.results).toEqual([
+    { file: "b.md", index: 1, score: 0.85 },
+    { file: "a.md", index: 0, score: 0.15 },
+  ]);
+  // Single document choice returns score 1 without HTTP
+  const singleChoice = await choiceClient.rerank("nebula", [docs[0]!]);
+  expect(seen).toHaveLength(2);
+  expect(singleChoice.results).toEqual([{ file: "a.md", index: 0, score: 1 }]);
+
+  // 3. OpenAI Decisions wire shape (batch predicate + choice)
+  const oaiBatch = new JevReranker(`${base}/decisions#gpt-6-luna`, { api: "openai-decisions", style: "batch" });
+  const oaiBatchRes = await oaiBatch.rerank("nebula", docs);
+  expect(seen).toHaveLength(3);
+  expect(Array.isArray(seen[2]!.body.questions)).toBe(true);
+  expect(oaiBatchRes.results[0]).toEqual({ file: "b.md", index: 1, score: 0.91 });
+
+  const oaiChoice = new JevReranker(`${base}/decisions#gpt-6-luna`, { api: "openai-decisions", style: "choice" });
+  const oaiChoiceRes = await oaiChoice.rerank("nebula", docs);
+  expect(seen).toHaveLength(4);
+  expect(oaiChoiceRes.results[0]).toEqual({ file: "b.md", index: 1, score: 0.88 });
+
+  // 4. Rejects credentials, query strings, missing #model, and invalid style/api
+  expect(() => new JevReranker("https://user:pass@example.com/v1/decisions#m")).toThrow();
+  expect(() => new JevReranker("https://example.com/v1/decisions?foo=1#m")).toThrow();
+  expect(() => new JevReranker("https://example.com/v1/decisions")).toThrow();
+  expect(() => new JevReranker(`${base}#m`, { style: "invalid" as never })).toThrow("Invalid TypeSafe rerank options");
+  expect(() => new JevReranker(`${base}#m`, { api: "invalid" as never })).toThrow("Invalid TypeSafe rerank options");
+});

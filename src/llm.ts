@@ -1134,7 +1134,7 @@ export class LlamaCpp implements LLM {
     if (isJevModel(this.rerankModelUri)) {
       this.jevReranker = new JevReranker(this.rerankModelUri, config.rerankOptions);
     } else if (config.rerankOptions !== undefined) {
-      throw new Error("rerankOptions requires a typesafe: rerank model");
+      throw new Error("rerankOptions requires a remote rerank model (typesafe:model or http[s]://endpoint#model)");
     }
     this.modelCacheDir = config.modelCacheDir || MODEL_CACHE_DIR;
     this.expandContextSize = resolveExpandContextSize(config.expandContextSize);
@@ -1582,6 +1582,8 @@ export class LlamaCpp implements LLM {
         try {
           this.embedContexts.push(await model.createEmbeddingContext({
             contextSize: LlamaCpp.EMBED_CONTEXT_SIZE,
+            // Pooled embeddings need the full sequence in one evaluation batch.
+            batchSize: LlamaCpp.EMBED_CONTEXT_SIZE,
             ...(threads > 0 ? { threads } : {}),
           }));
         } catch {
