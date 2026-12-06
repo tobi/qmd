@@ -4700,6 +4700,63 @@ describe("Vector Search collection filter", () => {
     await cleanupTestDb(store);
   });
 
+  test("a local-model search skips the vector row scan when the index holds no remote embedding", async () => {
+    const store = await createTestStore();
+    try {
+      const db = store.db;
+      const collection = await createTestCollection();
+      store.ensureVecTable(DIMS);
+      await insertVecDoc(store, collection, "localhash", [vector(1, 0)]);
+
+      const statements: string[] = [];
+      const recording: Database = {
+        prepare: (sql: string) => {
+          statements.push(sql);
+          return db.prepare(sql);
+        },
+        transaction: (fn) => db.transaction(fn),
+        exec: (sql: string) => db.exec(sql),
+        loadExtension: (path: string) => db.loadExtension(path),
+        close: () => db.close(),
+        get inTransaction() {
+          return db.inTransaction;
+        },
+      };
+      const results = await searchVec(recording, "ignored", "test-model", 3, collection, undefined, query);
+      expect(results.map((r) => r.hash)).toEqual(["localhash"]);
+
+      const remoteSql = statements.filter((sql) => sql.includes("'remote-openai:*'"));
+      expect(remoteSql.filter((sql) => sql.includes(`FROM ${VEC_ROWS_TABLE} vr`))).toEqual([]);
+      expect(remoteSql.length).toBeGreaterThan(0);
+
+      const plan = (db.prepare(`EXPLAIN QUERY PLAN ${remoteSql[0]}`).all() as { detail: string }[]).map((row) => row.detail);
+      expect(plan.join(" | ")).toContain("idx_content_vectors_model_fingerprint");
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("a local-model search without sqlite-vec fails even when its filter matches nothing", async () => {
+    const store = await createTestStore();
+    try {
+      const collection = await createTestCollection();
+      store.ensureVecTable(DIMS);
+      await insertVecDoc(store, collection, "localhash", [vector(1, 0)]);
+
+      // A connection that never loaded sqlite-vec still sees the vector table in the schema.
+      const bare = openDatabase(store.dbPath);
+      try {
+        const absent = { field: "category", operator: "eq", value: "absent" } as const;
+        await expect(searchVec(bare, "ignored", "test-model", 3, undefined, undefined, query, undefined, absent))
+          .rejects.toThrow("no such module: vec0");
+      } finally {
+        bare.close();
+      }
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
   test("searchVec returns a hash shared with an out-of-scope collection once, named for the scoped collection", async () => {
     const store = await createTestStore();
     const included = await createTestCollection({ name: "included", pwd: "/test/included" });

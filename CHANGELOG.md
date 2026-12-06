@@ -5,6 +5,7 @@
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
+- Speed up vector search with a local embedding model on an index with no remote embeddings: the check that refuses remote vectors takes one index lookup there instead of reading every in-scope vector row.
 
 ## [2.9.0] - 2026-11-17
 
