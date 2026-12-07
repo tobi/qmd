@@ -727,10 +727,11 @@ export type LlamaCppConfig = {
    * Low-VRAM mode (default: false).
    *
    * The pipeline stages (expand → embed → search → rerank) are inherently sequential,
-   * so when this is enabled the heavy generate (~2 GB) and rerank (~2.3 GB) models are
-   * disposed immediately after each use, while the tiny embed model (~320 MB) stays
-   * resident. Peak VRAM drops from ~5.4 GB to ~2.6 GB at the cost of per-stage load
-   * latency (~3 s → ~5.6 s on a typical GPU).
+   * so when this is enabled the heavy generate and rerank models are disposed
+   * immediately after each use, while the embed model (308 MiB of weights) stays
+   * resident. Measured on an RTX 3090 Ti with the GPU otherwise free: about 1.2 GB
+   * resident between queries instead of 4.8 GB, and a 3.8 GB peak instead of 5.4 GB,
+   * at the cost of per-stage load latency (~3.7 s → ~6.1 s per hybrid query).
    *
    * Use when the GPU is shared with another large model (e.g. Ollama) or on
    * memory-constrained GPUs where loading all three at once fails. Addresses #275
@@ -1161,8 +1162,8 @@ export class LlamaCpp implements LLM {
    */
   private readonly lifecycle: LlmResourceLifecycle;
 
-  // Low-VRAM mode: dispose generate/rerank models after each use so peak VRAM
-  // stays under ~2.6 GB instead of ~5.4 GB. Calls to expandQuery and rerank
+  // Low-VRAM mode: dispose generate/rerank models after each use so VRAM peaks
+  // near 3.8 GB instead of 5.4 GB on a free GPU. Calls to expandQuery and rerank
   // serialize through per-method chains to prevent dispose from racing with
   // another caller's in-flight use of the same model.
   private lowVram: boolean;
@@ -1741,12 +1742,14 @@ export class LlamaCpp implements LLM {
   // Shrink-under-pressure fallback when free VRAM cannot fit the default.
   private static readonly RERANK_CONTEXT_SIZE_TIGHT = 2048;
   // Threshold below which we shrink to the tight size.  The default 4096
-  // context costs ~1.15 GB with flash attention; the threshold also holds
-  // back ~350 MB for the rerank model itself and a margin for concurrent
+  // context budgets ~1.15 GB under the cost model below; the remaining ~350 MB
+  // of the threshold is margin for the rerank model and concurrent
   // allocations.  Picked empirically — see the cost model below.
   private static readonly RERANK_VRAM_SHRINK_THRESHOLD_MB = 1500;
-  // Cost model: a rerank context with flash attention is roughly 0.28 MB
-  // per token (measured: 4096-ctx ≈ 1146 MB, 2048-ctx ≈ 568 MB).  Used by
+  // Cost model: budget 0.28 MB per token for a rerank context with flash
+  // attention (1,147 MB at 4096, 573 MB at 2048).  Measured with
+  // node-llama-cpp 3.22.3 on an RTX 3090 Ti, a context holds 526 MiB (4096)
+  // and 300 MiB (2048) after first use, so the budget is conservative.  Used by
   // `computeParallelism` to budget each context's VRAM footprint against
   // the actual chosen size, not a constant that assumed 2048.
   private static readonly RERANK_CTX_MB_PER_TOKEN = 0.28;
@@ -1809,10 +1812,8 @@ export class LlamaCpp implements LLM {
       const model = await this.ensureRerankModel();
       const contextSize = await this.resolveRerankContextSize();
       this.rerankContextSize = contextSize;
-      // perContextMB derives from the *actual* chosen size, not a constant
-      // that assumed 2048.  Pre-fix this was hardcoded to 1000 MB, which
-      // both under-budgeted the 4096 default (~1146 MB) and over-budgeted
-      // the 2048 fallback (~568 MB), skewing parallelism in both directions.
+      // perContextMB derives from the *actual* chosen size, so parallelism
+      // is budgeted for the 4096 default and the 2048 fallback alike.
       const perContextMB = Math.ceil(contextSize * LlamaCpp.RERANK_CTX_MB_PER_TOKEN);
       const n = Math.min(await this.computeParallelism(perContextMB), 4);
       const threads = await this.threadsPerContext(n);
@@ -2466,7 +2467,7 @@ export class LlamaCpp implements LLM {
       } catch (retryError) {
         if (!isInsufficientVramError(retryError)) throw retryError;
         // Second pass: the embed model is the only heavy weight we held back
-        // on pass one. Drop it now (~568 MB) and try once more. Skip when the
+        // on pass one. Drop it now (308 MiB of weights) and try once more. Skip when the
         // caller is embed itself — it cannot make progress without the model.
         if (needs === "embed") throw retryError;
         await this.bestEffort(() => this.disposeEmbedModel(), "disposeEmbedModel");
@@ -2531,7 +2532,7 @@ export class LlamaCpp implements LLM {
   }
 
   /**
-   * Dispose embedding contexts (~143 MB each) but keep the embed model
+   * Dispose embedding contexts (68 MiB each when created, up to ~128 MiB after use) but keep the embed model
    * resident. Used by withReclaim on non-embed paths to free a few hundred MB
    * of context VRAM without paying the embed model's reload cost. The next
    * embed call lazily recreates the contexts.
