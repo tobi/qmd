@@ -79,6 +79,7 @@ import {
   type RankedListMeta,
 } from "../src/store.js";
 import type { CollectionConfig } from "../src/collections.js";
+import { getMetadataByFilepath } from "../src/metadata-store.js";
 import { LEGACY_VEC_TABLE, VEC_COLLECTION_IDS_TABLE, VEC_ROWS_TABLE, VEC_TABLE, deletePartitionRows, resolveCollectionId, vecInteger } from "../src/vec-layout.js";
 
 // =============================================================================
@@ -2971,6 +2972,242 @@ describe("Reciprocal Rank Fusion", () => {
     expect(semanticWeights).toEqual([2.0, 1.0, 2.0]);
     expect(fixedOrder.findIndex(r => r.file === "original-vector.md"))
       .toBeLessThan(fixedOrder.findIndex(r => r.file === "lex-expansion-only.md"));
+  });
+
+  test("searchVec with precomputedEmbedding rejects when session.signal is already aborted", async () => {
+    const store = await createTestStore();
+    try {
+      store.ensureVecTable(4);
+      const now = new Date().toISOString();
+      insertContent(store.db, "h-abort", "content", now);
+      insertDocument(store.db, "docs", "a.md", "A", "h-abort", now, now);
+      store.insertEmbedding("h-abort", 0, 0, new Float32Array([1, 0, 0, 0]), "local-embed", now);
+
+      const controller = new AbortController();
+      controller.abort(new DOMException("aborted", "AbortError"));
+      const abortedSession = {
+        embed: async () => null,
+        embedBatch: async () => [],
+        expandQuery: async () => [],
+        rerank: async () => ({ results: [], model: "" }),
+        isValid: false,
+        signal: controller.signal,
+      };
+      await expect(
+        searchVec(store.db, "q", "local-embed", 5, undefined, abortedSession, [1, 0, 0, 0]),
+      ).rejects.toThrow("aborted");
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("getMetadataByFilepath handles >1000 distinct collections without SQLite expression-depth error", async () => {
+    const store = await createTestStore();
+    try {
+      const filepaths: string[] = [];
+      for (let i = 0; i < 1050; i++) {
+        filepaths.push(`qmd://col_${i}/doc.md`);
+      }
+      const meta = getMetadataByFilepath(store.db, filepaths);
+      expect(meta.size).toBe(0);
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("vectorSearchQuery reuses null context from searchVec without re-querying getContextForFile", async () => {
+    const store = await createTestStore();
+    try {
+      store.db.exec(`CREATE TABLE ${VEC_TABLE} (collection_id INTEGER, embedding BLOB)`);
+      store.expandQuery = vi.fn(async () => []);
+      const getContextSpy = vi.fn(() => null);
+      store.getContextForFile = getContextSpy;
+      store.searchVec = vi.fn(async (): Promise<SearchResult[]> => [{
+        filepath: "qmd://docs/a.md",
+        displayPath: "docs/a.md",
+        title: "A",
+        hash: "h1",
+        docid: "h1",
+        collectionName: "docs",
+        modifiedAt: "",
+        bodyLength: 4,
+        body: "body",
+        context: null,
+        metadata: {},
+        score: 0.9,
+        source: "vec",
+      }]);
+
+      const results = await vectorSearchQuery(store, "query", { limit: 5 });
+      expect(results).toHaveLength(1);
+      expect(results[0]!.context).toBeNull();
+      expect(getContextSpy).not.toHaveBeenCalled();
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("vectorSearchQuery does not invoke default llm.embedBatch when store.searchVec is overridden", async () => {
+    const store = await createTestStore();
+    try {
+      store.db.exec(`CREATE TABLE ${VEC_TABLE} (collection_id INTEGER, embedding BLOB)`);
+      store.expandQuery = vi.fn(async () => [
+        { type: "vec" as const, query: "expanded semantic query" },
+      ]);
+      const searchVecSpy = vi.fn(async (q: string): Promise<SearchResult[]> => [{
+        filepath: "qmd://docs/a.md",
+        displayPath: "docs/a.md",
+        title: "A",
+        hash: "h1",
+        docid: "h1",
+        collectionName: "docs",
+        modifiedAt: "",
+        bodyLength: 4,
+        body: q,
+        context: null,
+        metadata: {},
+        score: 0.9,
+        source: "vec",
+      }]);
+      store.searchVec = searchVecSpy;
+
+      // Under CI=true (no local GGUF models), default llm.embedBatch would throw
+      // if called; overridden store.searchVec must keep baseline behavior.
+      const results = await vectorSearchQuery(store, "primary query", { limit: 5 });
+      expect(results).toHaveLength(1);
+      expect(searchVecSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("vectorSearchQuery chunks embedBatch calls to <=64 inputs and preserves embedding order", async () => {
+    const store = await createTestStore();
+    try {
+      const now = new Date().toISOString();
+      store.ensureVecTable(4);
+      insertContent(store.db, "h-first", "target document for primary query in chunk 1", now);
+      insertDocument(store.db, "docs", "first.md", "First", "h-first", now, now);
+      store.insertEmbedding("h-first", 0, 0, new Float32Array([0, 0, 1, 0]), "local-test-embed", now);
+
+      insertContent(store.db, "h-last", "target document for 70th variant in chunk 2", now);
+      insertDocument(store.db, "docs", "last.md", "Last", "h-last", now, now);
+      store.insertEmbedding("h-last", 0, 0, new Float32Array([0, 1, 0, 0]), "local-test-embed", now);
+
+      const variants = Array.from({ length: 70 }, (_, i) => ({
+        type: "vec" as const,
+        query: `variant_${i}`,
+      }));
+      store.expandQuery = vi.fn(async () => variants);
+
+      const batchSizes: number[] = [];
+      Object.assign(store, {
+        llm: {
+          embedModelName: "local-test-embed",
+          embedBatch: vi.fn(async (texts: string[]) => {
+            if (texts.length > 64) {
+              throw new Error("Invalid remote embedding inputs (max 64 inputs, 64 KiB each)");
+            }
+            batchSizes.push(texts.length);
+            return texts.map((text) => ({
+              embedding: text.includes("primary query")
+                ? [0, 0, 1, 0]
+                : text.includes("variant_69")
+                  ? [0, 1, 0, 0]
+                  : [1, 0, 0, 0],
+              model: "local-test-embed",
+            }));
+          }),
+        },
+      });
+
+      const results = await vectorSearchQuery(store, "primary query", { limit: 5 });
+      expect(batchSizes).toEqual([64, 7]);
+      expect(results.map(r => r.file)).toContain("qmd://docs/first.md");
+      expect(results.map(r => r.file)).toContain("qmd://docs/last.md");
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("searchVec without sqlite-vec fails at assertRemoteEmbeddingBoundary before embedding and on empty metadata filters", async () => {
+    const store = await createTestStore();
+    try {
+      const now = new Date().toISOString();
+      store.ensureVecTable(4);
+      insertContent(store.db, "h-bare", "local vector content", now);
+      insertDocument(store.db, "docs", "bare.md", "Bare", "h-bare", now, now);
+      store.insertEmbedding("h-bare", 0, 0, new Float32Array([1, 0, 0, 0]), "local-test-embed", now);
+
+      // Open the same DB without loading sqlite-vec: schema still has vectors_by_collection.
+      const bare = openDatabase(store.dbPath);
+      try {
+        const absentFilter = { field: "category", operator: "eq", value: "absent" } as const;
+        await expect(
+          searchVec(bare, "ignored", "local-test-embed", 3, undefined, undefined, [1, 0, 0, 0], undefined, absentFilter),
+        ).rejects.toThrow("no such module: vec0");
+
+        const embedSpy = vi.fn(async () => ({ embedding: [1, 0, 0, 0], model: "local-test-embed" }));
+        const controller = new AbortController();
+        const spySession = {
+          embed: embedSpy,
+          embedBatch: async () => [],
+          expandQuery: async () => [],
+          rerank: async () => ({ results: [], model: "" }),
+          isValid: true,
+          signal: controller.signal,
+        };
+        await expect(
+          searchVec(bare, "unfiltered query", "local-test-embed", 3, undefined, spySession),
+        ).rejects.toThrow("no such module: vec0");
+        expect(embedSpy).not.toHaveBeenCalled();
+      } finally {
+        bare.close();
+      }
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("local-model searchVec uses covering index fast path and skips vector_rows boundary scan when no remote embeddings exist", async () => {
+    const store = await createTestStore();
+    try {
+      const now = new Date().toISOString();
+      store.ensureVecTable(4);
+      insertContent(store.db, "h-local", "local vector content", now);
+      insertDocument(store.db, "docs", "local.md", "Local", "h-local", now, now);
+      store.insertEmbedding("h-local", 0, 0, new Float32Array([1, 0, 0, 0]), "local-test-embed", now);
+
+      const db = store.db;
+      const statements: string[] = [];
+      const recording: Database = {
+        prepare: (sql: string) => {
+          statements.push(sql);
+          return db.prepare(sql);
+        },
+        transaction: (fn) => db.transaction(fn),
+        exec: (sql: string) => db.exec(sql),
+        loadExtension: (path: string) => db.loadExtension(path),
+        close: () => db.close(),
+        get inTransaction() {
+          return db.inTransaction;
+        },
+      };
+
+      const results = await searchVec(recording, "ignored", "local-test-embed", 3, "docs", undefined, [1, 0, 0, 0]);
+      expect(results.map((r) => r.hash)).toEqual(["h-local"]);
+
+      const remoteChecks = statements.filter((sql) => sql.includes("remote-openai:"));
+      expect(remoteChecks.length).toBeGreaterThan(0);
+      expect(remoteChecks.filter((sql) => sql.includes(`FROM ${VEC_ROWS_TABLE} vr`))).toEqual([]);
+
+      const plan = (db.prepare(`EXPLAIN QUERY PLAN ${remoteChecks[0]}`).all() as { detail: string }[])
+        .map((row) => row.detail)
+        .join(" | ");
+      expect(plan).toContain("idx_content_vectors_model_fingerprint");
+    } finally {
+      await cleanupTestDb(store);
+    }
   });
 
   test("RRF adds top-rank bonus", () => {

@@ -122,6 +122,18 @@ export function openDatabase(path: string): Database {
   const busyTimeoutMs = Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 120_000;
   db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
   enableWal(db, busyTimeoutMs);
+  // Read-path SQLite tuning: keep temp B-trees (FTS/sort) in memory, widen the
+  // lazily-allocated page cache to 64 MiB, and cap read-only mmap at 256 MiB
+  // so FTS/document pages stay zero-copy without pinning multi-GB vec0 blobs in RSS.
+  db.exec("PRAGMA temp_store = MEMORY");
+  db.exec("PRAGMA cache_size = -65536");
+  if (path !== ":memory:") {
+    try {
+      db.exec("PRAGMA mmap_size = 268435456");
+    } catch {
+      // Ignore on filesystems or builds without mmap support.
+    }
+  }
   return db;
 }
 
