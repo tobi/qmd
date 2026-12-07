@@ -5619,16 +5619,6 @@ function nearestVecDocuments(
 /** Enforce remote spaces in KNN scope without changing local-to-local compatibility. */
 function assertRemoteEmbeddingBoundary(db: Database, model: string, collectionName?: string | readonly string[], filter?: MetadataFilter): void {
   if (!hasVectorIndex(db)) return;
-  if (!model.startsWith("remote-openai:")) {
-    // Fast index-only range check on idx_content_vectors_model_fingerprint:
-    // if no remote-openai:* row exists anywhere in content_vectors, no row in
-    // vector_rows can satisfy `cv.model GLOB 'remote-openai:*'`, avoiding a
-    // full scan over vector_rows + vec0 on every local vector query.
-    const anyRemote = withLazyContentVectorMigration(db, () => db.prepare(
-      `SELECT 1 FROM content_vectors WHERE model >= 'remote-openai:' AND model < 'remote-openai;' LIMIT 1`
-    ).get());
-    if (!anyRemote) return;
-  }
   const names = scopedCollectionNames(collectionName);
   const ids = names ? Array.from(resolveCollectionIds(db, names).values()) : undefined;
   if (ids?.length === 0) return;
@@ -5650,6 +5640,14 @@ function assertRemoteEmbeddingBoundary(db: Database, model: string, collectionNa
   } else {
     // Local labels and legacy fingerprints keep their existing semantics, but
     // a local query must never rank a remote embedding space (or load ML first).
+    // Fast covering-index check on idx_content_vectors_model_fingerprint: when
+    // no remote-openai:* row exists and the partitioned vec0 table is readable,
+    // skip the vector_rows join. Unreadable tables fall through so preparing
+    // the boundary scan still throws `no such module: vec0` before embedding.
+    const anyRemote = withLazyContentVectorMigration(db, () => db.prepare(
+      `SELECT 1 FROM content_vectors WHERE model GLOB 'remote-openai:*' LIMIT 1`
+    ).get());
+    if (!anyRemote && readableVectorLayout(db)) return;
     conditions.push("cv.model GLOB 'remote-openai:*'");
   }
   const foreign = withLazyContentVectorMigration(db, () => db.prepare(`

@@ -3130,6 +3130,86 @@ describe("Reciprocal Rank Fusion", () => {
     }
   });
 
+  test("searchVec without sqlite-vec fails at assertRemoteEmbeddingBoundary before embedding and on empty metadata filters", async () => {
+    const store = await createTestStore();
+    try {
+      const now = new Date().toISOString();
+      store.ensureVecTable(4);
+      insertContent(store.db, "h-bare", "local vector content", now);
+      insertDocument(store.db, "docs", "bare.md", "Bare", "h-bare", now, now);
+      store.insertEmbedding("h-bare", 0, 0, new Float32Array([1, 0, 0, 0]), "local-test-embed", now);
+
+      // Open the same DB without loading sqlite-vec: schema still has vectors_by_collection.
+      const bare = openDatabase(store.dbPath);
+      try {
+        const absentFilter = { field: "category", operator: "eq", value: "absent" } as const;
+        await expect(
+          searchVec(bare, "ignored", "local-test-embed", 3, undefined, undefined, [1, 0, 0, 0], undefined, absentFilter),
+        ).rejects.toThrow("no such module: vec0");
+
+        const embedSpy = vi.fn(async () => ({ embedding: [1, 0, 0, 0], model: "local-test-embed" }));
+        const controller = new AbortController();
+        const spySession = {
+          embed: embedSpy,
+          embedBatch: async () => [],
+          expandQuery: async () => [],
+          rerank: async () => ({ results: [], model: "" }),
+          isValid: true,
+          signal: controller.signal,
+        };
+        await expect(
+          searchVec(bare, "unfiltered query", "local-test-embed", 3, undefined, spySession),
+        ).rejects.toThrow("no such module: vec0");
+        expect(embedSpy).not.toHaveBeenCalled();
+      } finally {
+        bare.close();
+      }
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("local-model searchVec uses covering index fast path and skips vector_rows boundary scan when no remote embeddings exist", async () => {
+    const store = await createTestStore();
+    try {
+      const now = new Date().toISOString();
+      store.ensureVecTable(4);
+      insertContent(store.db, "h-local", "local vector content", now);
+      insertDocument(store.db, "docs", "local.md", "Local", "h-local", now, now);
+      store.insertEmbedding("h-local", 0, 0, new Float32Array([1, 0, 0, 0]), "local-test-embed", now);
+
+      const db = store.db;
+      const statements: string[] = [];
+      const recording: Database = {
+        prepare: (sql: string) => {
+          statements.push(sql);
+          return db.prepare(sql);
+        },
+        transaction: (fn) => db.transaction(fn),
+        exec: (sql: string) => db.exec(sql),
+        loadExtension: (path: string) => db.loadExtension(path),
+        close: () => db.close(),
+        get inTransaction() {
+          return db.inTransaction;
+        },
+      };
+
+      const results = await searchVec(recording, "ignored", "local-test-embed", 3, "docs", undefined, [1, 0, 0, 0]);
+      expect(results.map((r) => r.hash)).toEqual(["h-local"]);
+
+      const remoteChecks = statements.filter((sql) => sql.includes("remote-openai:"));
+      expect(remoteChecks.length).toBeGreaterThan(0);
+      expect(remoteChecks.filter((sql) => sql.includes(`FROM ${VEC_ROWS_TABLE} vr`))).toEqual([]);
+
+      const plan = (db.prepare(`EXPLAIN QUERY PLAN ${remoteChecks[0]}`).all() as { detail: string }[])
+        .map((row) => row.detail)
+        .join(" | ");
+      expect(plan).toContain("idx_content_vectors_model_fingerprint");
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
   test("RRF adds top-rank bonus", () => {
     // doc1 is #1 in list1, doc2 is #2 in list1
     const list1 = [makeResult("doc1", 0.9), makeResult("doc2", 0.8)];
