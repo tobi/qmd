@@ -670,7 +670,7 @@ describe("LlamaCpp lowVram mode", () => {
     ]);
   });
 
-  test("expandQuery reclaim gives up after second-pass retry still fails for VRAM", async () => {
+  test("expandQuery reclaim falls back to the plain query after second-pass retry still fails for VRAM", async () => {
     const llm = new LlamaCpp({ lowVram: true });
     let attempts = 0;
 
@@ -683,9 +683,54 @@ describe("LlamaCpp lowVram mode", () => {
     (widen(llm) as { disposeEmbedContexts: () => Promise<void> }).disposeEmbedContexts = async () => undefined;
     (widen(llm) as { disposeEmbedModel: () => Promise<void> }).disposeEmbedModel = async () => undefined;
 
-    await expect(llm.expandQuery("test")).rejects.toThrow(/too large for the available VRAM/);
-    // Initial + first-pass retry + second-pass retry = 3 attempts, then surface.
+    await expect(llm.expandQuery("test")).resolves.toEqual([
+      { type: "lex", text: "test" },
+      { type: "vec", text: "test" },
+    ]);
     expect(attempts).toBe(3);
+  });
+
+  test("expandQuery reclaim covers a VRAM failure creating the generate context", async () => {
+    const events: string[] = [];
+    const llm = new LlamaCpp({ lowVram: true });
+    let contexts = 0;
+    const generateModel = {
+      createContext: async () => {
+        contexts++;
+        events.push(`expand:context-${contexts}`);
+        throw new Error("A context size of 2048 is too large for the available VRAM");
+      },
+    };
+
+    (widen(llm) as { ensureLlama: () => Promise<unknown> }).ensureLlama = async () => ({ createGrammar: async () => ({}) });
+    (widen(llm) as { ensureGenerateModel: () => Promise<unknown> }).ensureGenerateModel = async () => {
+      (widen(llm) as { generateModel: unknown }).generateModel = generateModel;
+      return generateModel;
+    };
+    (widen(llm) as { disposeGenerateModel: () => Promise<void> }).disposeGenerateModel = async () => {
+      events.push("dispose:generate");
+    };
+    (widen(llm) as { disposeRerankModel: () => Promise<void> }).disposeRerankModel = async () => {
+      events.push("dispose:rerank");
+    };
+    (widen(llm) as { disposeEmbedContexts: () => Promise<void> }).disposeEmbedContexts = async () => {
+      events.push("dispose:embed-contexts");
+    };
+    (widen(llm) as { disposeEmbedModel: () => Promise<void> }).disposeEmbedModel = async () => {
+      events.push("dispose:embed-model");
+    };
+
+    const result = await llm.expandQuery("test", { includeLexical: false });
+    expect(result).toEqual([{ type: "vec", text: "test" }]);
+    expect(events).toEqual([
+      "expand:context-1",
+      "dispose:rerank",
+      "dispose:embed-contexts",
+      "expand:context-2",
+      "dispose:embed-model",
+      "expand:context-3",
+      "dispose:generate",
+    ]);
   });
 
   test("embed reclaim surfaces a second VRAM error without ever escalating to embed-model dispose", async () => {

@@ -2127,11 +2127,17 @@ export class LlamaCpp implements LLM {
     }
     // Low-VRAM: serialize and dispose the generate model after each call so
     // peak VRAM stays bounded. Concurrent callers queue through generateChain.
-    // withReclaim retries once if loading generate fails for lack of VRAM:
-    // it drains the rerank chain and disposes rerank, then retries.
+    // withReclaim retries if loading generate or creating its context fails
+    // for lack of VRAM: it drains the rerank chain and disposes rerank, then
+    // retries. When every attempt fails, expansion degrades to the plain
+    // query, as it does outside low-VRAM mode.
     const next = this.generateChain.then(async () => {
       try {
         return await this.withReclaim("generate", () => this.expandQueryImpl(query, options));
+      } catch (error) {
+        if (!isInsufficientVramError(error)) throw error;
+        console.error("Structured query expansion failed:", error);
+        return LlamaCpp.plainQueryExpansion(query, options.includeLexical ?? true);
       } finally {
         await this.disposeGenerateModel();
       }
@@ -2168,7 +2174,9 @@ export class LlamaCpp implements LLM {
 
     // Set up inside the try so any failure (grammar creation, context
     // allocation/VRAM, session prompt) falls back to the original query
-    // instead of propagating and failing the caller's operation.
+    // instead of propagating and failing the caller's operation. In low-VRAM
+    // mode a VRAM failure propagates instead, so withReclaim can evict heavies
+    // and retry.
     let genContext: Awaited<ReturnType<LlamaModel["createContext"]>> | undefined;
     let sequence: { dispose: () => void | Promise<void> } | undefined;
     try {
@@ -2235,14 +2243,18 @@ export class LlamaCpp implements LLM {
       ];
       return includeLexical ? fallback : fallback.filter(q => q.type !== 'lex');
     } catch (error) {
+      if (this.lowVram && isInsufficientVramError(error)) throw error;
       console.error("Structured query expansion failed:", error);
-      // Fallback to original query
-      const fallback: Queryable[] = [{ type: 'vec', text: query }];
-      if (includeLexical) fallback.unshift({ type: 'lex', text: query });
-      return fallback;
+      return LlamaCpp.plainQueryExpansion(query, includeLexical);
     } finally {
       if (genContext) await disposeSequenceThenContext(sequence, genContext);
     }
+  }
+
+  private static plainQueryExpansion(query: string, includeLexical: boolean): Queryable[] {
+    const fallback: Queryable[] = [{ type: 'vec', text: query }];
+    if (includeLexical) fallback.unshift({ type: 'lex', text: query });
+    return fallback;
   }
 
   // Qwen3 reranker chat template overhead (system prompt, tags, separators).
