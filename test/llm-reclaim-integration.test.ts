@@ -13,8 +13,8 @@
  *    rather than a synthetic one.
  *
  * This file fills the gap by forcing a real allocation failure inside a
- * lowVram-mode `LlamaCpp`. We bump the static `RERANK_CONTEXT_SIZE` to a
- * value no GPU can satisfy, count how many times `rerankImpl` runs, and
+ * lowVram-mode `LlamaCpp`. We set `QMD_RERANK_CONTEXT_SIZE` to a value no
+ * GPU can satisfy, count how many times `rerankImpl` runs, and
  * verify the failure surfaces with a VRAM-shaped error after exactly three
  * attempts (initial + first-pass retry + second-pass retry).
  *
@@ -49,13 +49,12 @@ describe.skipIf(!GATE_ON)("LlamaCpp reclaim integration (real GPU)", () => {
   test("oversized rerank context triggers reclaim and gives up cleanly after 3 attempts", async () => {
     const llm = new LlamaCpp({ lowVram: true });
 
-    // Save and replace the static context-size cap.  The static is captured
-    // at class load, so process.env mutation alone would have no effect.
-    // Reflective swap is the cleanest way to force a real allocation that
-    // no GPU can satisfy.
-    const fieldOwner = widen(LlamaCpp) as { RERANK_CONTEXT_SIZE: number };
-    const originalSize = fieldOwner.RERANK_CONTEXT_SIZE;
-    fieldOwner.RERANK_CONTEXT_SIZE = 1_048_576;  // 1 M tokens, ~290 GB context
+    // Force a real allocation that no GPU can satisfy.  The engine resolves
+    // the rerank context size when it creates the contexts, and
+    // QMD_RERANK_CONTEXT_SIZE wins over the adaptive default, so the env
+    // override is the one input that reaches the allocation.
+    const originalSize = process.env.QMD_RERANK_CONTEXT_SIZE;
+    process.env.QMD_RERANK_CONTEXT_SIZE = "1048576";  // 1 M tokens
 
     // Spy on rerankImpl to count attempts.  Wrap, do not replace — the real
     // implementation must run so the real lib error surfaces.
@@ -88,7 +87,8 @@ describe.skipIf(!GATE_ON)("LlamaCpp reclaim integration (real GPU)", () => {
       // update the regex).
       expect(isInsufficientVramError(caught)).toBe(true);
     } finally {
-      fieldOwner.RERANK_CONTEXT_SIZE = originalSize;
+      if (originalSize === undefined) delete process.env.QMD_RERANK_CONTEXT_SIZE;
+      else process.env.QMD_RERANK_CONTEXT_SIZE = originalSize;
       await llm.dispose();
     }
   }, /* timeout ms */ 120_000);
