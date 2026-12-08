@@ -532,7 +532,7 @@ function resolveModelFileArgs(cacheDir: string, cli = false): { directory: strin
 }
 
 export async function pullModels(
-  models: string[],
+  models: ModelResolutionConfig,
   options: { refresh?: boolean; cacheDir?: string; cli?: boolean } = {}
 ): Promise<PullResult[]> {
   const cacheDir = options.cacheDir || MODEL_CACHE_DIR;
@@ -541,12 +541,14 @@ export async function pullModels(
   }
 
   const results: PullResult[] = [];
-  for (const model of models) {
-    if (isJevModel(model)) {
+  for (const role of ["embed", "generate", "rerank"] as const) {
+    const model = models[role];
+    if (model === undefined) continue;
+    if (role === "rerank" && isJevModel(model)) {
       new JevReranker(model); // Configuration only: no HTTP or local download.
       continue;
     }
-    if (isRemoteEmbedModel(model)) {
+    if (role === "embed" && isRemoteEmbedModel(model)) {
       // Validate, but never probe or download a configured HTTP embedding model.
       new RemoteEmbedder(model);
       continue;

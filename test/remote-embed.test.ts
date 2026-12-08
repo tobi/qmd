@@ -315,7 +315,9 @@ describe("explicit remote embeddings", () => {
     await new RemoteEmbedder(uri).embedBatch(["x"]);
     expect(http.mock.calls[1]?.[1]?.headers).toEqual({ "Content-Type": "application/json" });
     const cache = mkdtempSync(join(tmpdir(), "qmd-remote-cache-")); roots.push(cache);
-    expect(await pullModels([uri], { cacheDir: cache })).toEqual([]);
+    expect(await pullModels({ embed: uri }, { cacheDir: cache })).toEqual([]);
+    await expect(pullModels({ embed: "http://localhost/v1" }, { cacheDir: cache }))
+      .rejects.toThrow("Invalid remote embedding URI");
     expect(native.resolveModelFile).not.toHaveBeenCalled();
   });
 
