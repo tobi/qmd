@@ -790,10 +790,11 @@ describe("LlamaCpp embedding truncation", () => {
     llm.ensureEmbedContext = vi.fn().mockResolvedValue({ getEmbeddingFor });
 
     await llm.embed("x".repeat(2046));
-    expect(getEmbeddingFor).toHaveBeenLastCalledWith("x".repeat(2044));
+    await llm.embed("y".repeat(2044));
 
-    await llm.embed("x".repeat(2044));
-    expect(getEmbeddingFor).toHaveBeenLastCalledWith("x".repeat(2044));
+    expect(getEmbeddingFor).toHaveBeenCalledTimes(2);
+    expect(getEmbeddingFor).toHaveBeenNthCalledWith(1, "x".repeat(2044));
+    expect(getEmbeddingFor).toHaveBeenNthCalledWith(2, "y".repeat(2044));
   });
 });
 
