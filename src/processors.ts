@@ -135,6 +135,7 @@ export function createCommandProcessor(spec: CommandProcessorSpec, options: { cw
         if (error) reject(error); else resolve(documents!);
       };
       const abort = (): void => finish(new ProcessorFailure("PROCESSOR_ABORTED"));
+      signal.addEventListener("abort", abort, { once: true });
       timer = setTimeout(() => finish(new ProcessorFailure("PROCESSOR_TIMEOUT")), normalized.timeoutMs);
       child.on("error", () => finish(new ProcessorFailure("PROCESSOR_SPAWN_FAILED")));
       child.stdin.on("error", () => finish(new ProcessorFailure("PROCESSOR_INPUT_FAILED")));
