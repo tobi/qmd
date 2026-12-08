@@ -4,6 +4,14 @@
 
 ### Fixed
 
+- Keep the configuration's write lock in the cache directory
+  (`$XDG_CACHE_HOME/qmd/locks/`) instead of next to the config. The lock only
+  has to outlive a run, while the config's directory may be read-only — a
+  config symlinked into an immutable store (NixOS, a package-managed system
+  config) or on a read-only mount — and every command takes it, read-only ones
+  included, so those setups failed with `SQLITE_CANTOPEN` before reading
+  anything. The pending-rename journal stays beside the config, where a later
+  run can still finish an interrupted rename.
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
 
 ## [2.9.0] - 2026-11-17

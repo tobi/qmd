@@ -859,9 +859,15 @@ A **project-local** index created with `qmd init` lives at `.qmd/index.yml`
 (`.qmd/index.yaml` is also accepted) alongside a project-local `index.sqlite`,
 so config and index stay inside the project instead of `~/.config` / `~/.cache`.
 
-Keep generated `*.lock.sqlite` and `*.pending-rename.json` sidecars out of
-version control. If a collection rename is interrupted, leave its pending
-marker in place and repeat the same rename to finish index recovery.
+The write lock that serialises config mutations is not kept here: it lives in
+`$XDG_CACHE_HOME/qmd/locks/` (by default `~/.cache/qmd/locks/`), named after a
+hash of the config path it serialises, because a lock only has to outlive a
+run. Nothing else is required to read a config, so a config the process cannot
+write to — one symlinked into an immutable store, or on a read-only mount —
+still serves every command. Keep the `*.pending-rename.json` journal that
+appears next to the config out of version control. If a collection rename is
+interrupted, leave its pending marker in place and repeat the same rename to
+finish index recovery.
 
 ```yaml
 # ~/.config/qmd/index.yml
