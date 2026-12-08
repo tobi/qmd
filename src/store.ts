@@ -3577,6 +3577,7 @@ export type CacheKeyBody = {
   query?: string;
   model?: string;
   chunk?: string;
+  chunks?: string[];
   file?: string;
 };
 
@@ -5991,6 +5992,10 @@ export async function rerank(query: string, documents: { file: string; text: str
   // reuse another model's cache entries (#764).
   const cacheModel = llm.rerankModelName ?? model;
 
+  if (llm.rerankScoresCandidateSet) {
+    return rerankCandidateSet(rerankQuery, documents, cacheModel, db, llm, signal);
+  }
+
   const cachedResults: Map<string, number> = new Map();
   const uncachedDocsByChunk: Map<string, RerankDocument> = new Map();
 
@@ -6039,6 +6044,44 @@ export async function rerank(query: string, documents: { file: string; text: str
     .sort((a, b) => b.score - a.score);
   signal?.throwIfAborted();
   return results;
+}
+
+/**
+ * Batch and choice rerankers score each candidate against the others, so a
+ * score is only valid for the exact ordered list it came from (#1171). Cache
+ * the whole list under one key and send duplicate chunks as separate candidates.
+ */
+async function rerankCandidateSet(rerankQuery: string, documents: { file: string; text: string }[], cacheModel: string, db: Database, llm: LlamaCpp, signal?: AbortSignal): Promise<{ file: string; score: number }[]> {
+  const cacheKey = getCacheKey("rerank-set", { query: rerankQuery, model: cacheModel, chunks: documents.map(doc => doc.text) });
+  let scores = parseCandidateSetScores(getCachedResult(db, cacheKey), documents.length);
+  if (!scores) {
+    const callOptions = signal ? { model: cacheModel, signal } : { model: cacheModel };
+    const rerankResult = cacheModel.startsWith("remote-typesafe:")
+      ? await withLLMSessionForLlm(llm, session => session.rerank(rerankQuery, documents, callOptions), { signal, name: "rerank" })
+      : await llm.rerank(rerankQuery, documents, callOptions);
+    signal?.throwIfAborted();
+    const fresh: number[] = new Array(documents.length).fill(0);
+    for (const result of rerankResult.results) fresh[result.index] = result.score;
+    setCachedResult(db, cacheKey, JSON.stringify(fresh));
+    scores = fresh;
+  }
+  const results = documents
+    .map((doc, index) => ({ file: doc.file, score: scores[index]! }))
+    .sort((a, b) => b.score - a.score);
+  signal?.throwIfAborted();
+  return results;
+}
+
+function parseCandidateSetScores(cached: string | null, length: number): number[] | null {
+  if (cached === null) return null;
+  try {
+    const scores: unknown = JSON.parse(cached);
+    return Array.isArray(scores) && scores.length === length && scores.every(score => typeof score === "number" && Number.isFinite(score))
+      ? scores as number[]
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 // =============================================================================

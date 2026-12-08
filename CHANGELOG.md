@@ -5,6 +5,7 @@
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
+- Cache batch and choice rerank scores by the full ordered candidate list, and stop deduplicating chunk text for those styles, so a partially warm cache ranks the same as a cold one (#1171).
 
 ## [2.9.0] - 2026-11-17
 
