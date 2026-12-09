@@ -95,7 +95,7 @@ Retrieve document by path or `#docid`.
 
 | Param | Type | Description |
 |-------|------|-------------|
-| `path` | string | File path or `#docid` |
+| `file` | string | File path or `#docid` |
 | `full` | bool? | Return full content |
 | `lineNumbers` | bool? | Add line numbers |
 
