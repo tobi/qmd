@@ -28,7 +28,7 @@ import {
   type Stats,
 } from "fs";
 import { basename, dirname, isAbsolute, join, resolve } from "path";
-import { randomBytes } from "crypto";
+import { createHash, randomBytes } from "crypto";
 import { qmdHomedir } from "./paths.js";
 import { isBusyError, openDatabase } from "./db.js";
 import YAML from "yaml";
@@ -488,33 +488,62 @@ function resolveWriteTarget(configPath: string): string {
 }
 
 /**
- * Path of a sidecar file that belongs to one config target.
+ * Canonical path of a config target.
  *
  * Derived from the *resolved* write target — a symlinked config and the file it
  * points at share it — and canonicalised through the real path of its
  * directory, so relative/absolute spellings and symlinked parents map to the
- * same inode.
+ * same path.
  */
-function configSidecarPath(configPath: string, suffix: string): string {
+function canonicalConfigTarget(configPath: string): string {
   const target = resolve(resolveWriteTarget(configPath));
-  let dir = dirname(target);
   try {
     // The same directory reached through a different path (relative vs
-    // absolute, symlinked parent) must map to one name, including for
+    // absolute, symlinked parent) must map to one path, including for
     // in-process reentrancy.
-    dir = realpathSync(dir);
+    return join(realpathSync(dirname(target)), basename(target));
   } catch {
     // Missing directory: `resolve` already produced the absolute form.
+    return target;
   }
-  return join(dir, `${basename(target)}${suffix}`);
+}
+
+/**
+ * Path of a sidecar file that belongs to one config target, next to it.
+ *
+ * Only the pending-rename journal is located this way: it is durable evidence
+ * for a later run, so it has to stay with the config it describes. The lock is
+ * not, and lives in the cache directory instead (see {@link getConfigLockPath}).
+ */
+function configSidecarPath(configPath: string, suffix: string): string {
+  return `${canonicalConfigTarget(configPath)}${suffix}`;
+}
+
+/** Directory of the per-config lock databases, under the qmd cache directory. */
+function configLockDir(): string {
+  const cacheHome = process.env.XDG_CACHE_HOME
+    ? resolve(process.env.XDG_CACHE_HOME)
+    : join(qmdHomedir(), ".cache");
+  return join(cacheHome, "qmd", "locks");
 }
 
 /**
  * Path of the sidecar database that serialises writers for a config target.
- * The file is created on demand and deliberately never unlinked.
+ *
+ * The lock lives in the cache directory rather than next to the config. It
+ * carries no state: SQLite drops it when the process exits or dies, and nothing
+ * inspects the file. The config's own directory, meanwhile, is not always
+ * writable — a configuration symlinked into an immutable store (a NixOS
+ * install, a packaged system config) or onto a read-only mount is a legitimate
+ * setup, and every command opens this lock, read-only commands included. The
+ * name comes from the canonical target, so one config keeps one lock across
+ * every spelling of its path. The file is created on demand and deliberately
+ * never unlinked.
  */
 export function getConfigLockPath(configPath: string): string {
-  return configSidecarPath(configPath, LOCK_SUFFIX);
+  const target = canonicalConfigTarget(configPath);
+  const digest = createHash("sha256").update(target).digest("hex").slice(0, 16);
+  return join(configLockDir(), `${digest}-${basename(target)}${LOCK_SUFFIX}`);
 }
 
 /**
@@ -530,12 +559,12 @@ export function getConfigLockPath(configPath: string): string {
  * which a live writer looks abandoned, and no pathname anyone may unlink.
  */
 function withConfigLock<T>(targetPath: string, fn: (lockPath: string) => T): T {
-  // Create the directory first, then derive the sidecar path: canonicalisation
+  // Create both directories first, then derive the lock path: canonicalisation
   // through the real path of a directory that exists is stable, so a nested
   // acquisition in this process (mutation → publish) finds the same key.
-  const pendingLockPath = getConfigLockPath(targetPath);
-  mkdirSync(dirname(pendingLockPath), { recursive: true });
+  mkdirSync(dirname(resolve(resolveWriteTarget(targetPath))), { recursive: true });
   const lockPath = getConfigLockPath(targetPath);
+  mkdirSync(dirname(lockPath), { recursive: true });
 
   const depth = heldLocks.get(lockPath);
   if (depth !== undefined) {
