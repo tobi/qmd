@@ -247,6 +247,21 @@ describe("explicit remote embeddings", () => {
     expect(http).toHaveBeenCalledTimes(8);
   });
 
+  test("accepts the requested model ID echoed with different ASCII case, nothing looser", async () => {
+    // Routers such as OpenRouter echo the serving provider's spelling of the
+    // model ID (qwen/qwen3-embedding-8b -> Qwen/Qwen3-Embedding-8B).
+    const client = new RemoteEmbedder("http://localhost:1234/v1#qwen/qwen3-embedding-8b", { dimensions: 2 });
+    const http = vi.spyOn(globalThis, "fetch");
+    const good = [{ index: 0, embedding: [3, 4] }];
+    http.mockResolvedValueOnce(Response.json({ model: "Qwen/Qwen3-Embedding-8B", data: good }));
+    expect(await client.embedBatch(["one"])).toEqual([[3, 4]]);
+    // Different model, trailing space, Unicode KELVIN SIGN (lowercases to "k"), missing.
+    for (const model of ["qwen/qwen3-embedding-4b", "qwen/qwen3-embedding-8b ", "qwen/qwen3-embedding-8K", undefined]) {
+      http.mockResolvedValueOnce(Response.json({ model, data: good }));
+      await expect(client.embedBatch(["one"])).rejects.toThrow("Invalid remote embedding response");
+    }
+  });
+
   test("malformed indexing batch writes no vectors and never retries individual inputs", async () => {
     const http = mockEmbeddings();
     const f = fixture();
