@@ -43,6 +43,17 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Routers such as OpenRouter echo the serving provider's spelling of the model
+ * ID (qwen/qwen3-embedding-8b -> Qwen/Qwen3-Embedding-8B). Accept ASCII case
+ * differences only; any other difference, including Unicode case folding, is a
+ * different model.
+ */
+function sameModelId(echoed: unknown, requested: string): boolean {
+  const fold = (id: string) => id.replace(/[A-Z]/g, c => c.toLowerCase());
+  return typeof echoed === "string" && fold(echoed) === fold(requested);
+}
+
 /** No tokenizer, model discovery, normalization, fallback, or implicit auth. */
 export class RemoteEmbedder {
   private readonly endpoint: ReturnType<typeof parseRemoteEmbedUri>;
@@ -77,7 +88,7 @@ export class RemoteEmbedder {
       ...(this.options.dimensions !== undefined ? { dimensions: this.options.dimensions } : {}),
     }, this.options.apiKeyEnv, signal);
     const invalid = () => new Error("Invalid remote embedding response");
-    if (!record(body) || body.model !== this.endpoint.modelId || !Array.isArray(body.data) || body.data.length !== count) throw invalid();
+    if (!record(body) || !sameModelId(body.model, this.endpoint.modelId) || !Array.isArray(body.data) || body.data.length !== count) throw invalid();
     const vectors: number[][] = new Array(count);
     let dimension = this.options.dimensions;
     for (const item of body.data) {
