@@ -235,8 +235,11 @@ function publishSource(db: Database, collection: string, source: string, verdict
       } else {
         id = existing.id;
         if (existing.hash !== hash || !existing.active) {
-          updateDocument(db, id, title, hash, verdict.modifiedAt);
+          // Activate first: the documents_au trigger writes the raw body into
+          // documents_fts, and updateDocument must overwrite it with the
+          // CJK-normalized row.
           db.prepare("UPDATE documents SET active = 1 WHERE id = ?").run(id);
+          updateDocument(db, id, title, hash, verdict.modifiedAt);
           counts.updated++;
         } else if (existing.title !== title) {
           updateDocumentTitle(db, id, title, verdict.modifiedAt);
