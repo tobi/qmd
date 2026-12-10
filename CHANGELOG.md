@@ -5,6 +5,7 @@
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
+- Keep CJK text searchable with `qmd search` after a processed file changes; the update no longer overwrites the CJK-normalized FTS row with the raw body (#1185).
 
 ## [2.9.0] - 2026-11-17
 
