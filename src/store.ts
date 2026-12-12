@@ -6025,8 +6025,11 @@ export async function rerank(query: string, documents: { file: string; text: str
       for (const result of rerankResult.results) {
         signal?.throwIfAborted();
         const chunk = uncachedDocs[result.index]!.text;
-        const cacheKey = getCacheKey("rerank", { query: rerankQuery, model: cacheModel, chunk });
-        setCachedResult(db, cacheKey, result.score.toString());
+        // A fallback score is only valid for this request.
+        if (rerankResult.model !== "fallback") {
+          const cacheKey = getCacheKey("rerank", { query: rerankQuery, model: cacheModel, chunk });
+          setCachedResult(db, cacheKey, result.score.toString());
+        }
         cachedResults.set(chunk, result.score);
       }
       signal?.throwIfAborted();
