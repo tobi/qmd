@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Rerank in 1024-token batches instead of node-llama-cpp's 512-token default, which split a typical chunk into two or three evaluations. Reranking 40 typical chunks on CUDA takes about 16% less time, and each ranking context uses about 30 MB more VRAM.
+
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
