@@ -60,7 +60,7 @@ async function query(name = "query", target = handler) {
   expect(response.status, await response.clone().text()).toBe(200);
   const payload = await response.json() as {
     error?: unknown;
-    result: { isError?: boolean; structuredContent: { results: Array<{ source_relative_path: string }> } };
+    result: { isError?: boolean; structuredContent: { results: Array<{ file: string; source_relative_path: string }> } };
   };
   expect(payload.error).toBeUndefined();
   expect(payload.result.isError).not.toBe(true);
@@ -90,34 +90,34 @@ describe("MCP configured source handoff", () => {
   ])("refuses an invalid or outside-root mapping for %s", async (path) => {
     searchSpy.mockResolvedValue([result(path)]);
     const output = await query();
-    expect(output.structuredContent.results[0].source_relative_path).toBeNull();
+    expect(output.structuredContent.results[0]!.source_relative_path).toBeNull();
     expect(JSON.stringify(output)).not.toContain(sourceRoot);
     expect(JSON.stringify(output)).not.toContain("/tmp/unrelated");
   });
 
   test("reads supported collection configuration changes on the next query", async () => {
     const initial = await query();
-    expect(initial.structuredContent.results[0].source_relative_path).toBe("notes/_meta/source_path.md");
+    expect(initial.structuredContent.results[0]!.source_relative_path).toBe("notes/_meta/source_path.md");
     await store.addCollection("docs", { path: sourceRoot + "/changed" });
     const changed = await query();
-    expect(changed.structuredContent.results[0].source_relative_path).toBe("changed/_meta/source_path.md");
+    expect(changed.structuredContent.results[0]!.source_relative_path).toBe("changed/_meta/source_path.md");
     await store.addCollection("docs", { path: "/tmp/outside-root" });
     const outside = await query();
-    expect(outside.structuredContent.results[0].source_relative_path).toBeNull();
+    expect(outside.structuredContent.results[0]!.source_relative_path).toBeNull();
   });
 
   test("rejects a sibling whose name merely shares the root prefix", async () => {
     await store.addCollection("docs", { path: sourceRoot + "-other" });
     const output = await query();
-    expect(output.structuredContent.results[0].source_relative_path).toBeNull();
+    expect(output.structuredContent.results[0]!.source_relative_path).toBeNull();
   });
 
   test("keeps simultaneous source-root instances isolated", async () => {
     const other = createMcpHandler(() => createMcpServer(store, undefined, { sourceRoot: sourceRoot + "/notes" }));
     try {
       const [first, second] = await Promise.all([query(), query("query", other)]);
-      expect(first.structuredContent.results[0].source_relative_path).toBe("notes/_meta/source_path.md");
-      expect(second.structuredContent.results[0].source_relative_path).toBe("_meta/source_path.md");
+      expect(first.structuredContent.results[0]!.source_relative_path).toBe("notes/_meta/source_path.md");
+      expect(second.structuredContent.results[0]!.source_relative_path).toBe("_meta/source_path.md");
     } finally {
       await other.close();
     }
@@ -133,7 +133,7 @@ describe("MCP configured source handoff", () => {
     });
     const output = await query();
     expect(options.sourceRoot).toBe("/tmp/changed-after-construction");
-    expect(output.structuredContent.results[0].source_relative_path).toBe("notes/_meta/source_path.md");
+    expect(output.structuredContent.results[0]!.source_relative_path).toBe("notes/_meta/source_path.md");
   });
 
   test("keeps ordinary results unchanged without sourceRoot", async () => {
@@ -142,6 +142,6 @@ describe("MCP configured source handoff", () => {
     const output = await query();
     expect(output.structuredContent.results[0]).not.toHaveProperty("collection");
     expect(output.structuredContent.results[0]).not.toHaveProperty("source_relative_path");
-    expect(output.structuredContent.results[0].file).toBe("docs/_meta/source_path.md");
+    expect(output.structuredContent.results[0]!.file).toBe("docs/_meta/source_path.md");
   });
 });
