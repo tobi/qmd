@@ -5727,7 +5727,7 @@ export async function searchVec(db: Database, query: string, model: string, limi
 }
 
 /** Synchronous reads only; called inside the post-embedding read transaction. */
-function searchVecSnapshot(db: Database, embedding: number[], limit: number, collectionName?: string | readonly string[], filter: MetadataFilter | undefined, model: string): SearchResult[] {
+function searchVecSnapshot(db: Database, embedding: number[], limit: number, collectionName: string | readonly string[] | undefined, filter: MetadataFilter | undefined, model: string): SearchResult[] {
   const names = scopedCollectionNames(collectionName);
   let collectionIds: number[] | undefined;
   if (names) {
