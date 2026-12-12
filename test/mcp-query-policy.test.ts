@@ -186,7 +186,7 @@ describe("MCP split rerank query policy", () => {
     const { result } = await request("tools/list");
     expect(result.tools.some((tool: { name: string }) => tool.name === "query_reranked")).toBe(false);
     const query = result.tools.find((tool: { name: string }) => tool.name === "query")!;
-    expect(query.inputSchema.properties.rerank.default).toBe(true);
+    expect(query.inputSchema.properties.rerank?.default).toBe(true);
     await request("tools/call", { name: "query", arguments: { query: "pool" } });
     expect(store.search).toHaveBeenCalledTimes(1);
     expect(store.search).toHaveBeenCalledWith(expect.objectContaining({ rerank: true, candidateLimit: undefined }));
