@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- SDK embedding accepts an optional AbortSignal. Cancellation stops admitting
+  later work, awaits native operations already in flight, and leaves unfinished
+  documents eligible for another embedding run. Native evaluation admission
+  also stops after abort without cancelling shared model setup for other callers. #1061
+
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.

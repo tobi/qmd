@@ -2757,12 +2757,19 @@ export async function generateEmbeddings(
   store: Store,
   options?: EmbedOptions
 ): Promise<EmbedResult> {
+  options?.signal?.throwIfAborted();
   // Reject invalid batch options before taking the lock, so a caller with a bad
   // option sees that error rather than a "busy" from someone else's run.
   const batchOptions = resolveEmbedOptions(options);
+  const remoteEmbedding = getLlm(store).embedModelName?.startsWith("remote-openai:") ?? false;
   const lock = acquireEmbedLockForDb(store.db);
   try {
-    return await embedWithIndexLockHeld(store, batchOptions, options);
+    const result = await embedWithIndexLockHeld(store, batchOptions, options);
+    if (!remoteEmbedding) options?.signal?.throwIfAborted();
+    return result;
+  } catch (error) {
+    if (!remoteEmbedding) options?.signal?.throwIfAborted();
+    throw error;
   } finally {
     // Success, failure or cancellation: the next run must be able to start.
     lock?.release();
@@ -2837,6 +2844,7 @@ async function embedWithIndexLockHeld(
     const retryableChunks = (): FailedChunk[] =>
       [...failedChunks.values()].filter((state) => state.phase === "retryable");
     const recordFailure = (chunk: ChunkItem, reason: string) => {
+      if (options?.signal?.aborted) return;
       const key = chunkKey(chunk);
       const attempts = (failedChunks.get(key)?.attempts ?? 0) + 1;
       const phase: RetryPhase = failuresAreRetryable && attempts < MAX_RETRY_ATTEMPTS ? "retryable" : "exhausted";
@@ -2855,6 +2863,7 @@ async function embedWithIndexLockHeld(
       }
     };
     const tryEmbedChunk = async (chunk: ChunkItem): Promise<boolean> => {
+      if (!session.isValid) return false;
       try {
         const text = formatDocForEmbedding(chunk.text, chunk.title, embedModelUri);
         const result = await session.embed(text, { model });
@@ -2885,6 +2894,7 @@ async function embedWithIndexLockHeld(
       do {
         let retried = 0;
         for (const state of retryableChunks()) {
+          if (!session.isValid) break;
           retried++;
           await tryEmbedChunk(state.chunk);
         }
@@ -2906,6 +2916,7 @@ async function embedWithIndexLockHeld(
       const batchBytes = batchMeta.reduce((sum, doc) => sum + Math.max(0, doc.bytes), 0);
 
       for (const doc of batchDocs) {
+        if (!session.isValid) break;
         if (!doc.body.trim()) continue;
 
         const title = extractTitle(doc.body, doc.path);
@@ -2917,6 +2928,7 @@ async function embedWithIndexLockHeld(
           options?.chunkStrategy,
           session.signal,
         );
+        if (!session.isValid) break;
 
         for (let seq = 0; seq < chunks.length; seq++) {
           batchChunks.push({
@@ -2934,6 +2946,7 @@ async function embedWithIndexLockHeld(
         expectedChunksByHash.set(doc.hash, chunks.length);
       }
 
+      if (!session.isValid) break;
       totalChunks += batchChunks.length;
 
       if (batchChunks.length === 0) {
@@ -2946,6 +2959,7 @@ async function embedWithIndexLockHeld(
         const firstChunk = batchChunks[0]!;
         const firstText = formatDocForEmbedding(firstChunk.text, firstChunk.title, embedModelUri);
         const firstResult = await session.embed(firstText, { model });
+        if (!session.isValid) break;
         if (!firstResult) {
           throw new Error("Failed to get embedding dimensions from first chunk");
         }
@@ -3028,6 +3042,7 @@ async function embedWithIndexLockHeld(
             batchChunkBytesProcessed += chunkBatch.reduce((sum, c) => sum + c.bytes, 0);
           } else {
             for (const chunk of chunkBatch) {
+              if (!session.isValid) break;
               await tryEmbedChunk(chunk);
               batchChunkBytesProcessed += chunk.bytes;
               await retryFailedChunks();
