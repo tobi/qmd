@@ -3012,6 +3012,8 @@ async function embedWithIndexLockHeld(
           const planHash = embeddingPlanHash(planned, model, fingerprint);
           for (const chunk of planned) chunk.planHash = planHash;
         }
+        // Checkpoint validation may delete stale rows; never join another writer.
+        assertNoForeignTransaction();
         const saved = checkpointSequences(db, planned, model, fingerprint, options?.resume ?? false);
         for (const chunk of planned) if (!saved.has(chunk.seq)) batchChunks.push(chunk);
         expectedChunksByHash.set(doc.hash, chunks.length);
