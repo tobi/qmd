@@ -35,7 +35,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import YAML from "yaml";
 import {
   addCollection,
@@ -57,7 +57,7 @@ const childScript = join(thisDir, "_helpers", "config-mutation-child.ts");
 // reaches the lock holder. The tsx CLI wrapper would exec a second node that
 // owns the config lock and forward its output, so a kill would orphan the real
 // holder with its write transaction still open.
-const tsxImport = join(thisDir, "..", "node_modules", "tsx", "dist", "esm", "index.mjs");
+const tsxImport = pathToFileURL(join(thisDir, "..", "node_modules", "tsx", "dist", "esm", "index.mjs")).href;
 const isBunRuntime = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
 
 const tempDirs: string[] = [];

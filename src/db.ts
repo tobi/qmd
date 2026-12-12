@@ -25,7 +25,8 @@ let _sqliteVecLoad: ((db: LoadableSqliteDatabase) => void) | null;
 if (isBun) {
   // Dynamic string prevents tsc from resolving bun:sqlite on Node.js builds
   const bunSqlite = "bun:" + "sqlite";
-  const BunDatabase = (await import(/* @vite-ignore */ bunSqlite)).Database;
+  const BunDatabase: (new (path: string) => Database & { close(throwOnError?: boolean): void })
+    & { setCustomSQLite(path: string): void } = (await import(/* @vite-ignore */ bunSqlite)).Database;
 
   // See: https://bun.com/docs/runtime/sqlite#setcustomsqlite
   if (process.platform === "darwin") {
@@ -41,7 +42,16 @@ if (isBun) {
     }
   }
 
-  _Database = BunDatabase;
+  // better-sqlite3's close() finalizes every statement and releases the file
+  // at once. bun:sqlite's default close (sqlite3_close_v2) keeps the
+  // connection open until each prepared statement is finalized or collected,
+  // which on Windows leaves the database file locked; close(true) matches
+  // better-sqlite3.
+  _Database = class extends BunDatabase {
+    override close(throwOnError = true): void {
+      super.close(throwOnError);
+    }
+  };
 
   // setCustomSQLite may have silently failed — test that extensions actually work.
   try {

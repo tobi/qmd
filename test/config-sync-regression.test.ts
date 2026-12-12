@@ -34,7 +34,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import YAML from "yaml";
 import { createStore } from "../src/index.js";
 import {
@@ -60,7 +60,7 @@ import {
 const thisDir = dirname(fileURLToPath(import.meta.url));
 const workerScript = join(thisDir, "_helpers", "config-sync-worker.ts");
 const holderScript = join(thisDir, "_helpers", "config-mutation-child.ts");
-const tsxImport = join(thisDir, "..", "node_modules", "tsx", "dist", "esm", "index.mjs");
+const tsxImport = pathToFileURL(join(thisDir, "..", "node_modules", "tsx", "dist", "esm", "index.mjs")).href;
 const isBunRuntime = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
 
 const tempDirs: string[] = [];

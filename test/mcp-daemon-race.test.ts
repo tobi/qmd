@@ -29,7 +29,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn, type ChildProcess } from "node:child_process";
 import {
   claimMcpDaemonPidfile,
@@ -47,7 +47,7 @@ const qmdScript = join(projectRoot, "src", "cli", "qmd.ts");
 // wrapper would exec a second node that owns the critical section and forward
 // its output, so a kill would orphan the real holder and leave the transaction
 // open — and readiness would arrive one event loop late.
-const tsxImport = join(projectRoot, "node_modules", "tsx", "dist", "esm", "index.mjs");
+const tsxImport = pathToFileURL(join(projectRoot, "node_modules", "tsx", "dist", "esm", "index.mjs")).href;
 const helperScript = join(thisDir, "_helpers", "mcp-daemon-race-helper.ts");
 const isBunRuntime = "Bun" in globalThis;
 
@@ -307,7 +307,7 @@ async function runSandboxQmd(
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   // Same single-process launch for the CLI, so three concurrent starters are
   // three processes racing on the pidfile rather than six (and `--import` takes
-  // an absolute path, since cwd here is the sandbox, not the repo).
+  // an absolute file URL, since cwd here is the sandbox, not the repo).
   const runner = isBunRuntime
     ? { command: process.execPath, args: [qmdScript, ...args] }
     : { command: process.execPath, args: ["--import", tsxImport, qmdScript, ...args] };

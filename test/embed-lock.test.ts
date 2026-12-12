@@ -12,7 +12,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { closeSync, existsSync, openSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn, type ChildProcess } from "node:child_process";
 import {
   acquireEmbedLock,
@@ -29,7 +29,7 @@ const holderScript = join(thisDir, "_helpers", "embed-lock-holder.ts");
 // reaches the lock holder. The tsx CLI wrapper would exec a second node that
 // owns the lock and forward its output, so a kill would orphan the real holder
 // and readiness would arrive one event loop late.
-const tsxImport = join(thisDir, "..", "node_modules", "tsx", "dist", "esm", "index.mjs");
+const tsxImport = pathToFileURL(join(thisDir, "..", "node_modules", "tsx", "dist", "esm", "index.mjs")).href;
 const isBunRuntime = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
 
 type Child = {
