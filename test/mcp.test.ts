@@ -1370,6 +1370,25 @@ describe("MCP HTTP Transport — 2026-07-28 protocol", () => {
     expect(serverInfo?.name).toBe("qmd");
   });
 
+  test("document tools return portable text by default on the sessionless protocol", async () => {
+    for (const [name, args] of [
+      ["get", { file: "readme.md" }],
+      ["multi_get", { pattern: "readme.md,api.md" }],
+    ] as const) {
+      const { status, json } = await postMcp(
+        { jsonrpc: "2.0", id: 32, method: "tools/call",
+          params: { name, arguments: args, _meta: mcp2026Meta } },
+        { "MCP-Protocol-Version": MCP_2026, "Mcp-Method": "tools/call", "Mcp-Name": name },
+      );
+      expect(status).toBe(200);
+      expect(json.error).toBeUndefined();
+      expect(json.result.isError).not.toBe(true);
+      expect(json.result.content.length).toBeGreaterThan(0);
+      expect(json.result.content.every((item: { type: string }) => item.type === "text")).toBe(true);
+      expect(json.result.content.map((item: { text: string }) => item.text).join("\n")).toContain("Project README");
+    }
+  });
+
   test("POST without Mcp-Method is HeaderMismatch (-32020)", async () => {
     const { status, json } = await postMcp(
       {
