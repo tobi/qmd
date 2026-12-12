@@ -68,6 +68,31 @@ async function insertVectorDoc(store: QMDStore, collection: string, path: string
 }
 
 describe("opt-in embedding checkpoints", () => {
+  test("does not invalidate a checkpoint inside a foreign transaction after chunk preparation", async () => {
+    const { store, llm } = await fixture();
+    await store.embed({ resume: true });
+    const saved = rows(store);
+    expect(saved).toHaveLength(1);
+    const db = store.internal.db;
+    const tokenize = llm.tokenize.bind(llm);
+    let began = false;
+    llm.tokenize = async (text: string) => {
+      if (!began) {
+        db.exec("BEGIN");
+        began = true;
+      }
+      return tokenize(text);
+    };
+    try {
+      await expect(store.embed({ resume: false })).rejects.toThrow("another writer's transaction");
+      expect(db.inTransaction).toBe(true);
+      expect(rows(store)).toEqual(saved);
+    } finally {
+      if (db.inTransaction) db.exec("ROLLBACK");
+    }
+    expect(rows(store)).toEqual(saved);
+  });
+
   test("default embedding retains the existing incomplete-document cleanup", async () => {
     const { store } = await fixture();
     const result = await store.embed();
