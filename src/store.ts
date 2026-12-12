@@ -2761,13 +2761,14 @@ export async function generateEmbeddings(
   // Reject invalid batch options before taking the lock, so a caller with a bad
   // option sees that error rather than a "busy" from someone else's run.
   const batchOptions = resolveEmbedOptions(options);
+  const remoteEmbedding = getLlm(store).embedModelName?.startsWith("remote-openai:") ?? false;
   const lock = acquireEmbedLockForDb(store.db);
   try {
     const result = await embedWithIndexLockHeld(store, batchOptions, options);
-    options?.signal?.throwIfAborted();
+    if (!remoteEmbedding) options?.signal?.throwIfAborted();
     return result;
   } catch (error) {
-    options?.signal?.throwIfAborted();
+    if (!remoteEmbedding) options?.signal?.throwIfAborted();
     throw error;
   } finally {
     // Success, failure or cancellation: the next run must be able to start.
