@@ -4,7 +4,7 @@ import { LlamaCpp, withLLMSessionForLlm } from "../src/llm.js";
 const turn = () => new Promise(resolve => setImmediate(resolve));
 function deferred() { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; }
 function fixture(contexts: unknown[]) {
-  const llm = Object.create(LlamaCpp.prototype) as LlamaCpp;
+  const llm = new LlamaCpp({ inactivityTimeoutMs: 0 });
   Object.assign(llm, { _ciMode: false, embedModelUri: "fixture", touchActivity() {},
     ensureEmbedContexts: async () => contexts, ensureEmbedContext: async () => contexts[0],
     truncateToContextSize: async (text: string) => ({ text, truncated: false, limit: 100 }),
