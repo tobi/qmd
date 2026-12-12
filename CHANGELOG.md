@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in split query policy with separate bounded reranking tools for embedded MCP servers.
+- Optional source-root-relative MCP result metadata for authorized filesystem handoffs.
+
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
