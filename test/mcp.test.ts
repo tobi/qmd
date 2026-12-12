@@ -1028,9 +1028,11 @@ describe.skipIf(!!process.env.CI)("MCP HTTP Transport", () => {
     const res = await fetch(`${baseUrl}/health`);
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("application/json");
-    const body = await res.json() as { status?: string; uptime?: unknown };
+    const body = await res.json() as { status?: string; uptime?: unknown; documents?: unknown; needsEmbedding?: unknown };
     expect(body.status).toBe("ok");
     expect(typeof body.uptime).toBe("number");
+    expect(typeof body.documents).toBe("number");
+    expect(typeof body.needsEmbedding).toBe("number");
   });
 
   test("GET /other returns 404", async () => {
@@ -1472,6 +1474,22 @@ describe("MCP HTTP Transport — 2026-07-28 protocol", () => {
       .run(`${slug}.md`, slug, `hash-${slug}`, now, now);
     db.close();
   }
+
+  test("GET /health reports current document and pending embedding counts without a model", async () => {
+    const before = await fetch(`${baseUrl}/health`);
+    expect(before.status).toBe(200);
+    const body = await before.json() as { status?: string; uptime?: number; documents?: number; needsEmbedding?: number };
+    expect(body.status).toBe("ok");
+    expect(typeof body.uptime).toBe("number");
+    expect(body.documents).toBe(activeDocuments());
+    expect(typeof body.needsEmbedding).toBe("number");
+    addDocument("health-count-refresh");
+    const after = await fetch(`${baseUrl}/health`);
+    expect(after.status).toBe(200);
+    const updated = await after.json() as { documents: number; needsEmbedding: number };
+    expect(updated.documents).toBe(body.documents! + 1);
+    expect(updated.needsEmbedding).toBe(body.needsEmbedding! + 1);
+  });
 
   test("server/discover serves cached instructions after the index changes", async () => {
     const first = await discoverInstructions(20);
