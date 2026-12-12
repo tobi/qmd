@@ -58,7 +58,10 @@ async function query(name = "query", target = handler) {
     }),
   }));
   expect(response.status, await response.clone().text()).toBe(200);
-  const payload = await response.json();
+  const payload = await response.json() as {
+    error?: unknown;
+    result: { isError?: boolean; structuredContent: { results: Array<{ source_relative_path: string }> } };
+  };
   expect(payload.error).toBeUndefined();
   expect(payload.result.isError).not.toBe(true);
   return payload.result;
