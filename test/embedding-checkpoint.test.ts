@@ -42,7 +42,7 @@ async function fixture(): Promise<{ store: QMDStore; llm: ReturnType<typeof fake
   const body = "# Long document\n\n" + Array.from({ length: 180 }, (_, i) => `Line ${String(i).padStart(4, "0")}: resumable checkpoint data.\n`).join("");
   await writeFile(join(a, "long.md"), body);
   await writeFile(join(b, "long.md"), body);
-  const store = await createStore({ dbPath: join(dir, "index.sqlite"), config: { collections: { a: { path: a }, b: { path: b } } } });
+  const store = await createStore({ dbPath: join(dir, "index.sqlite"), config: { collections: { a: { path: a, pattern: "**/*.md" }, b: { path: b, pattern: "**/*.md" } } } });
   cleanup.push(() => store.close());
   const llm = fakeLlm();
   setDefaultLlamaCpp(llm as any);
@@ -158,6 +158,7 @@ describe("opt-in embedding checkpoints", () => {
       cleanup.push(async () => writer.close());
       let committed = false;
       const racingDb: Database = {
+        get inTransaction() { return db.inTransaction; },
         prepare(sql) {
           const statement = db.prepare(sql);
           if (sql !== "SELECT 1 FROM content_vectors WHERE chunk_plan_hash != '' LIMIT 1") return statement;
