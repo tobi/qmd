@@ -72,6 +72,7 @@ describe("MCP split rerank query policy", () => {
     expect(result.structuredContent).toEqual({ results: [] });
     expect(store.search).toHaveBeenCalledTimes(1);
     expect(store.search).toHaveBeenCalledWith({
+      signal: expect.any(AbortSignal),
       query: "pool timeout", collections: ["docs"], filter, limit: 10, minScore: 0,
       candidateLimit: undefined, rerank: false, intent: "databases",
     });
@@ -85,6 +86,7 @@ describe("MCP split rerank query policy", () => {
     expect(result.isError).not.toBe(true);
     expect(store.search).toHaveBeenCalledTimes(1);
     expect(store.search).toHaveBeenCalledWith({
+      signal: expect.any(AbortSignal),
       queries: [{ type: "lex", query: "pool" }], collections: ["other"], filter,
       limit: 10, minScore: 0, candidateLimit: 10, rerank: true, intent: undefined,
     });
