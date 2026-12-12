@@ -208,6 +208,7 @@ export type ModelInfo = {
  * Options for embedding
  */
 export type EmbedOptions = {
+  /** Stop native admission after abort; shared setup and admitted evaluations settle. */
   signal?: AbortSignal;
   model?: string;
   isQuery?: boolean;
@@ -1799,15 +1800,19 @@ export class LlamaCpp implements LLM {
       return this.withOperationLease(async () => (await this.embedRemote([text], options))[0]!);
     }
 
+    if (options.signal?.aborted) return null;
     return this.withOperationLease(async () => {
+      if (options.signal?.aborted) return null;
       // Ping activity at start to keep models alive during this operation
       this.touchActivity();
 
       try {
         const context = await this.ensureEmbedContext();
+        if (options.signal?.aborted) return null;
 
         // Guard: truncate text that exceeds model context window to prevent GGML crash
         const { text: safeText, truncated, limit } = await this.truncateToContextSize(text);
+        if (options.signal?.aborted) return null;
         if (truncated) {
           console.warn(`⚠ Text truncated to fit embedding context (${limit} tokens)`);
         }
@@ -1819,6 +1824,7 @@ export class LlamaCpp implements LLM {
           model: options.model ?? this.embedModelUri,
         };
       } catch (error) {
+        if (options.signal?.aborted) return null;
         console.error("Embedding error:", error);
         return null;
       }
@@ -1831,6 +1837,7 @@ export class LlamaCpp implements LLM {
    */
   async embedBatch(texts: string[], options: EmbedOptions = {}): Promise<(EmbeddingResult | null)[]> {
     if (this.remoteEmbedder) return this.withOperationLease(() => this.embedRemote(texts, options));
+    if (options.signal?.aborted) return texts.map(() => null);
     if (this._ciMode) throw new Error("LLM operations are disabled in CI (set CI=true)");
     if (texts.length === 0) return [];
 
@@ -1845,11 +1852,13 @@ export class LlamaCpp implements LLM {
     texts: string[],
     options: EmbedOptions
   ): Promise<(EmbeddingResult | null)[]> {
+    if (options.signal?.aborted) return texts.map(() => null);
     // Ping activity at start to keep models alive during this operation
     this.touchActivity();
 
     try {
       const contexts = await this.ensureEmbedContexts();
+      if (options.signal?.aborted) return texts.map(() => null);
       const n = contexts.length;
 
       if (n === 1) {
@@ -1857,8 +1866,10 @@ export class LlamaCpp implements LLM {
         const context = contexts[0]!;
         const embeddings: ({ embedding: number[]; model: string } | null)[] = [];
         for (const text of texts) {
+          if (options.signal?.aborted) { embeddings.push(null); continue; }
           try {
             const { text: safeText, truncated, limit } = await this.truncateToContextSize(text);
+            if (options.signal?.aborted) { embeddings.push(null); continue; }
             if (truncated) {
               console.warn(`⚠ Batch text truncated to fit embedding context (${limit} tokens)`);
             }
@@ -1884,8 +1895,10 @@ export class LlamaCpp implements LLM {
           const ctx = contexts[i]!;
           const results: (EmbeddingResult | null)[] = [];
           for (const text of chunk) {
+            if (options.signal?.aborted) { results.push(null); continue; }
             try {
               const { text: safeText, truncated, limit } = await this.truncateToContextSize(text);
+              if (options.signal?.aborted) { results.push(null); continue; }
               if (truncated) {
                 console.warn(`⚠ Batch text truncated to fit embedding context (${limit} tokens)`);
               }
@@ -1903,6 +1916,7 @@ export class LlamaCpp implements LLM {
 
       return chunkResults.flat();
     } catch (error) {
+      if (options.signal?.aborted) return texts.map(() => null);
       console.error("Batch embedding error:", error);
       return texts.map(() => null);
     }
@@ -2371,6 +2385,7 @@ class LLMSession implements ILLMSession {
   private abortController: AbortController;
   private maxDurationTimer: ReturnType<typeof setTimeout> | null = null;
   private name: string;
+  private unlinkExternalSignal: (() => void) | null = null;
 
   private constructor(llm: LlamaCpp, lifecycle: LlmResourceLifecycle, options: LLMSessionOptions = {}) {
     this.llm = llm;
@@ -2383,9 +2398,10 @@ class LLMSession implements ILLMSession {
       if (options.signal.aborted) {
         this.abortController.abort(options.signal.reason);
       } else {
-        options.signal.addEventListener("abort", () => {
-          this.abortController.abort(options.signal!.reason);
-        }, { once: true });
+        const signal = options.signal;
+        const onAbort = () => this.abortController.abort(signal.reason);
+        signal.addEventListener("abort", onAbort, { once: true });
+        this.unlinkExternalSignal = () => signal.removeEventListener("abort", onAbort);
       }
     }
 
@@ -2438,6 +2454,8 @@ class LLMSession implements ILLMSession {
       this.maxDurationTimer = null;
     }
 
+    this.unlinkExternalSignal?.();
+    this.unlinkExternalSignal = null;
     this.abortController.abort(new Error("Session released"));
     this.lifecycle.releaseSessionLease();
   }
