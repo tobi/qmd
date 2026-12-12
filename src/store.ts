@@ -1430,6 +1430,7 @@ function initializeDatabase(db: Database): void {
       model TEXT NOT NULL,
       embed_fingerprint TEXT NOT NULL DEFAULT '',
       total_chunks INTEGER NOT NULL DEFAULT 1,
+      chunk_plan_hash TEXT NOT NULL DEFAULT '',
       embedded_at TEXT NOT NULL,
       PRIMARY KEY (hash, seq)
     )
@@ -1821,7 +1822,7 @@ export type Store = {
   // Vector/embedding operations
   getHashesForEmbedding: () => { hash: string; body: string; path: string }[];
   clearAllEmbeddings: () => void;
-  insertEmbedding: (hash: string, seq: number, pos: number, embedding: Float32Array, model: string, embeddedAt: string, totalChunks?: number, fingerprint?: string) => void;
+  insertEmbedding: (hash: string, seq: number, pos: number, embedding: Float32Array, model: string, embeddedAt: string, totalChunks?: number, fingerprint?: string, planHash?: string) => void;
 };
 
 // =============================================================================
@@ -2483,6 +2484,8 @@ export class EmbedLockBusyError extends Error {
 export type EmbedOptions = {
   signal?: AbortSignal;
   force?: boolean;
+  /** Keep completed chunks from interrupted plans and resume only identical plans. Default: false. */
+  resume?: boolean;
   model?: string;
   /**
    * Restrict embedding to documents in a single collection.
@@ -2522,6 +2525,7 @@ type ChunkItem = {
   tokens: number;
   bytes: number;
   expectedTotalChunks: number;
+  planHash: string;
 };
 
 function validatePositiveIntegerOption(name: string, value: number | undefined, fallback: number): number {
@@ -2548,8 +2552,65 @@ const CONTENT_VECTOR_DESIRED_COLUMNS: { name: string; definition: string }[] = [
   { name: "model", definition: "TEXT NOT NULL DEFAULT ''" },
   { name: "embed_fingerprint", definition: "TEXT NOT NULL DEFAULT ''" },
   { name: "total_chunks", definition: "INTEGER NOT NULL DEFAULT 1" },
+  { name: "chunk_plan_hash", definition: "TEXT NOT NULL DEFAULT ''" },
   { name: "embedded_at", definition: "TEXT NOT NULL DEFAULT ''" },
 ];
+
+// Legacy rows retain their existing completeness rules. Checkpoint rows also
+// need one coherent plan across every model/fingerprint row of the same hash.
+const CHECKPOINT_CHUNK_COUNT_SQL = `CASE WHEN
+  EXISTS (SELECT 1 FROM content_vectors cp
+    WHERE cp.hash = content_vectors.hash AND cp.chunk_plan_hash != '')
+  AND (MIN(chunk_plan_hash) != MAX(chunk_plan_hash)
+    OR MIN(seq) != 0 OR MAX(seq) != MAX(total_chunks) - 1
+    OR MIN(total_chunks) != MAX(total_chunks)
+    OR EXISTS (SELECT 1 FROM content_vectors cp
+      WHERE cp.hash = content_vectors.hash AND
+        (cp.chunk_plan_hash != content_vectors.chunk_plan_hash
+          OR cp.model != content_vectors.model
+          OR cp.embed_fingerprint != content_vectors.embed_fingerprint
+          OR cp.total_chunks != content_vectors.total_chunks)))
+  THEN 0 ELSE COUNT(*) END`;
+
+function embeddingPlanHash(chunks: readonly ChunkItem[], model: string, fingerprint: string): string {
+  const digest = createHash("sha256").update(JSON.stringify(["embedding-plan-v1", model, fingerprint, chunks.length]));
+  for (const chunk of chunks) {
+    digest.update(JSON.stringify([chunk.seq, chunk.pos, formatDocForEmbedding(chunk.text, chunk.title, model)]));
+  }
+  return digest.digest("hex");
+}
+
+function checkpointSequences(
+  db: Database, chunks: readonly ChunkItem[], model: string, fingerprint: string, resume: boolean,
+): Set<number> {
+  if (chunks.length === 0) return new Set();
+  const hash = chunks[0]!.hash;
+  return withLazyContentVectorMigration(db, () => db.transaction(() => {
+    const rows = db.prepare(`SELECT seq, pos, model, embed_fingerprint, total_chunks, chunk_plan_hash
+      FROM content_vectors WHERE hash = ?`).all(hash) as Array<{
+        seq: number; pos: number; model: string; embed_fingerprint: string; total_chunks: number; chunk_plan_hash: string;
+      }>;
+    if (rows.length === 0 || (!resume && rows.every(row => row.chunk_plan_hash === ""))) return new Set<number>();
+    const lookup = hasVectorIndex(db) ? storedEmbeddingLookup(db) : undefined;
+    const valid = resume && rows.every(row => {
+      const chunk = chunks[row.seq];
+      return chunk !== undefined && row.pos === chunk.pos && row.total_chunks === chunks.length
+        && row.model === model && row.embed_fingerprint === fingerprint
+        && row.chunk_plan_hash === chunk.planHash && lookup?.(hash, row.seq) !== undefined;
+    });
+    if (!valid) {
+      deletePartitionRowsOfHash(db, hash);
+      db.prepare("DELETE FROM content_vectors WHERE hash = ?").run(hash);
+      return new Set<number>();
+    }
+    return new Set(rows.map(row => row.seq));
+  }).immediate());
+}
+
+function hasEmbeddingCheckpoints(db: Database): boolean {
+  return withLazyContentVectorMigration(db, () =>
+    Boolean(db.prepare("SELECT 1 FROM content_vectors WHERE chunk_plan_hash != '' LIMIT 1").get()));
+}
 
 function isContentVectorColumnError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
@@ -2576,6 +2637,8 @@ function ensureContentVectorsStatusIndex(db: Database): void {
       CREATE INDEX IF NOT EXISTS idx_content_vectors_model_fingerprint
       ON content_vectors(model, embed_fingerprint, hash, total_chunks)
     `);
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_content_vectors_checkpoints
+      ON content_vectors(hash) WHERE chunk_plan_hash != ''`);
   } catch (error) {
     if (!isContentVectorColumnError(error)) {
       throw error;
@@ -2624,7 +2687,7 @@ function getPendingEmbeddingDocs(db: Database, collection?: string, model: strin
       FROM documents d
       JOIN content c ON d.hash = c.hash
       LEFT JOIN (
-        SELECT hash, model, COUNT(*) AS chunk_count, MAX(total_chunks) AS expected_chunks
+        SELECT hash, model, ${CHECKPOINT_CHUNK_COUNT_SQL} AS chunk_count, MAX(total_chunks) AS expected_chunks
         FROM content_vectors
         WHERE model = ? AND embed_fingerprint = ?
         GROUP BY hash, model, embed_fingerprint
@@ -2757,12 +2820,19 @@ export async function generateEmbeddings(
   store: Store,
   options?: EmbedOptions
 ): Promise<EmbedResult> {
+  options?.signal?.throwIfAborted();
   // Reject invalid batch options before taking the lock, so a caller with a bad
   // option sees that error rather than a "busy" from someone else's run.
   const batchOptions = resolveEmbedOptions(options);
+  const remoteEmbedding = getLlm(store).embedModelName?.startsWith("remote-openai:") ?? false;
   const lock = acquireEmbedLockForDb(store.db);
   try {
-    return await embedWithIndexLockHeld(store, batchOptions, options);
+    const result = await embedWithIndexLockHeld(store, batchOptions, options);
+    if (!remoteEmbedding) options?.signal?.throwIfAborted();
+    return result;
+  } catch (error) {
+    if (!remoteEmbedding) options?.signal?.throwIfAborted();
+    throw error;
   } finally {
     // Success, failure or cancellation: the next run must be able to start.
     lock?.release();
@@ -2837,6 +2907,7 @@ async function embedWithIndexLockHeld(
     const retryableChunks = (): FailedChunk[] =>
       [...failedChunks.values()].filter((state) => state.phase === "retryable");
     const recordFailure = (chunk: ChunkItem, reason: string) => {
+      if (options?.signal?.aborted) return;
       const key = chunkKey(chunk);
       const attempts = (failedChunks.get(key)?.attempts ?? 0) + 1;
       const phase: RetryPhase = failuresAreRetryable && attempts < MAX_RETRY_ATTEMPTS ? "retryable" : "exhausted";
@@ -2855,6 +2926,7 @@ async function embedWithIndexLockHeld(
       }
     };
     const tryEmbedChunk = async (chunk: ChunkItem): Promise<boolean> => {
+      if (!session.isValid) return false;
       try {
         const text = formatDocForEmbedding(chunk.text, chunk.title, embedModelUri);
         const result = await session.embed(text, { model });
@@ -2863,7 +2935,7 @@ async function embedWithIndexLockHeld(
           return false;
         }
         assertNoForeignTransaction();
-        insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(result.embedding), model, now, chunk.expectedTotalChunks, fingerprint);
+        insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(result.embedding), model, now, chunk.expectedTotalChunks, fingerprint, chunk.planHash);
         chunksEmbedded++;
         successesSinceRetry++;
         clearFailure(chunk);
@@ -2885,6 +2957,7 @@ async function embedWithIndexLockHeld(
       do {
         let retried = 0;
         for (const state of retryableChunks()) {
+          if (!session.isValid) break;
           retried++;
           await tryEmbedChunk(state.chunk);
         }
@@ -2906,6 +2979,7 @@ async function embedWithIndexLockHeld(
       const batchBytes = batchMeta.reduce((sum, doc) => sum + Math.max(0, doc.bytes), 0);
 
       for (const doc of batchDocs) {
+        if (!session.isValid) break;
         if (!doc.body.trim()) continue;
 
         const title = extractTitle(doc.body, doc.path);
@@ -2917,9 +2991,11 @@ async function embedWithIndexLockHeld(
           options?.chunkStrategy,
           session.signal,
         );
+        if (!session.isValid) break;
 
+        const planned: ChunkItem[] = [];
         for (let seq = 0; seq < chunks.length; seq++) {
-          batchChunks.push({
+          planned.push({
             hash: doc.hash,
             path: doc.path,
             title,
@@ -2929,11 +3005,21 @@ async function embedWithIndexLockHeld(
             tokens: chunks[seq]!.tokens,
             bytes: encoder.encode(chunks[seq]!.text).length,
             expectedTotalChunks: chunks.length,
+            planHash: "",
           });
         }
+        if (options?.resume) {
+          const planHash = embeddingPlanHash(planned, model, fingerprint);
+          for (const chunk of planned) chunk.planHash = planHash;
+        }
+        // Checkpoint validation may delete stale rows; never join another writer.
+        assertNoForeignTransaction();
+        const saved = checkpointSequences(db, planned, model, fingerprint, options?.resume ?? false);
+        for (const chunk of planned) if (!saved.has(chunk.seq)) batchChunks.push(chunk);
         expectedChunksByHash.set(doc.hash, chunks.length);
       }
 
+      if (!session.isValid) break;
       totalChunks += batchChunks.length;
 
       if (batchChunks.length === 0) {
@@ -2946,6 +3032,7 @@ async function embedWithIndexLockHeld(
         const firstChunk = batchChunks[0]!;
         const firstText = formatDocForEmbedding(firstChunk.text, firstChunk.title, embedModelUri);
         const firstResult = await session.embed(firstText, { model });
+        if (!session.isValid) break;
         if (!firstResult) {
           throw new Error("Failed to get embedding dimensions from first chunk");
         }
@@ -2993,7 +3080,7 @@ async function embedWithIndexLockHeld(
               const chunk = chunkBatch[i]!;
               const embedding = embeddings[i];
               if (embedding) {
-                insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(embedding.embedding), model, now, chunk.expectedTotalChunks, fingerprint);
+                insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(embedding.embedding), model, now, chunk.expectedTotalChunks, fingerprint, chunk.planHash);
                 stored.push(chunk);
               } else {
                 unembedded.push(chunk);
@@ -3028,6 +3115,7 @@ async function embedWithIndexLockHeld(
             batchChunkBytesProcessed += chunkBatch.reduce((sum, c) => sum + c.bytes, 0);
           } else {
             for (const chunk of chunkBatch) {
+              if (!session.isValid) break;
               await tryEmbedChunk(chunk);
               batchChunkBytesProcessed += chunk.bytes;
               await retryFailedChunks();
@@ -3050,7 +3138,7 @@ async function embedWithIndexLockHeld(
 
       await retryFailedChunks(true);
 
-      const removedPartialChunks = removeIncompleteEmbeddings(db, expectedChunksByHash, model);
+      const removedPartialChunks = options?.resume ? 0 : removeIncompleteEmbeddings(db, expectedChunksByHash, model);
       if (removedPartialChunks > 0) {
         chunksEmbedded = Math.max(0, chunksEmbedded - removedPartialChunks);
       }
@@ -3162,7 +3250,7 @@ export function createStore(dbPath?: string): Store {
     // Vector/embedding operations
     getHashesForEmbedding: () => getHashesForEmbedding(db),
     clearAllEmbeddings: () => clearAllEmbeddings(db),
-    insertEmbedding: (hash: string, seq: number, pos: number, embedding: Float32Array, model: string, embeddedAt: string, totalChunks?: number, fingerprint?: string) => insertEmbedding(db, hash, seq, pos, embedding, model, embeddedAt, totalChunks, fingerprint),
+    insertEmbedding: (hash: string, seq: number, pos: number, embedding: Float32Array, model: string, embeddedAt: string, totalChunks?: number, fingerprint?: string, planHash?: string) => insertEmbedding(db, hash, seq, pos, embedding, model, embeddedAt, totalChunks, fingerprint, planHash),
   };
 
   return store;
@@ -3429,7 +3517,7 @@ export function getHashesNeedingEmbedding(db: Database, collection?: string, mod
       SELECT COUNT(DISTINCT d.hash) as count
       FROM documents d
       LEFT JOIN (
-        SELECT hash, model, COUNT(*) AS chunk_count, MAX(total_chunks) AS expected_chunks
+        SELECT hash, model, ${CHECKPOINT_CHUNK_COUNT_SQL} AS chunk_count, MAX(total_chunks) AS expected_chunks
         FROM content_vectors
         WHERE model = ? AND embed_fingerprint = ?
         GROUP BY hash, model, embed_fingerprint
@@ -5450,10 +5538,27 @@ function compileCurrentMetadataFilter(filter: MetadataFilter): { sql: string; pa
  * eligibility subquery itself rather than a bound list of rowids, so however
  * many rows a filter admits, none of them is read onto the heap.
  */
-function knnVecScanner(db: Database, partitioned: boolean, filter?: MetadataFilter): (embedding: Float32Array, k: number, target: VecScanTarget) => VecMatch[] {
+function knnVecScanner(db: Database, partitioned: boolean, filter?: MetadataFilter, checkpointModel?: string): (embedding: Float32Array, k: number, target: VecScanTarget) => VecMatch[] {
   const conditions = ["embedding MATCH ?", "k = ?"];
   if (partitioned) conditions.push("collection_id = ?");
-  const eligible = filter ? metadataEligibleRowsSql(filter) : undefined;
+  const eligible = filter ? metadataEligibleRowsSql(filter)
+    : checkpointModel !== undefined ? { sql: ` FROM ${VEC_ROWS_TABLE} vr WHERE 1 = 1`, params: [] as SQLiteValue[] }
+    : undefined;
+  if (eligible && checkpointModel !== undefined) {
+    eligible.sql += ` AND (
+      NOT EXISTS (SELECT 1 FROM content_vectors cp WHERE cp.hash = vr.hash AND cp.chunk_plan_hash != '')
+      OR (EXISTS (SELECT 1 FROM content_vectors WHERE hash = vr.hash
+        GROUP BY hash HAVING MAX(total_chunks) > 0
+          AND ${CHECKPOINT_CHUNK_COUNT_SQL} = MAX(total_chunks)
+          AND MIN(model) = ? AND MAX(model) = ?
+          AND MIN(embed_fingerprint) = ? AND MAX(embed_fingerprint) = ?
+          AND MIN(chunk_plan_hash) != '')
+        AND (SELECT COUNT(*) FROM ${VEC_ROWS_TABLE} cp
+          WHERE cp.hash = vr.hash AND cp.collection_id = vr.collection_id)
+          = (SELECT MAX(total_chunks) FROM content_vectors WHERE hash = vr.hash)))`;
+    const fingerprint = getEmbeddingFingerprint(checkpointModel);
+    eligible.params.push(checkpointModel, checkpointModel, fingerprint, fingerprint);
+  }
   if (eligible) conditions.push(`rowid IN (SELECT vr.id ${eligible.sql}${partitioned ? " AND vr.collection_id = ?" : ""})`);
   const statement = db.prepare(`
     SELECT rowid, distance
@@ -5619,12 +5724,12 @@ export async function searchVec(db: Database, query: string, model: string, limi
   return db.transaction(() => {
     if (!hasVectorIndex(db)) return [];
     assertRemoteEmbeddingBoundary(db, model, collectionName, filter);
-    return searchVecSnapshot(db, embedding, limit, collectionName, filter);
+    return searchVecSnapshot(db, embedding, limit, collectionName, filter, model);
   })();
 }
 
 /** Synchronous reads only; called inside the post-embedding read transaction. */
-function searchVecSnapshot(db: Database, embedding: number[], limit: number, collectionName?: string | readonly string[], filter?: MetadataFilter): SearchResult[] {
+function searchVecSnapshot(db: Database, embedding: number[], limit: number, collectionName: string | readonly string[] | undefined, filter: MetadataFilter | undefined, model: string): SearchResult[] {
   const names = scopedCollectionNames(collectionName);
   let collectionIds: number[] | undefined;
   if (names) {
@@ -5646,7 +5751,7 @@ function searchVecSnapshot(db: Database, embedding: number[], limit: number, col
   const scanned = collectionIds && eligible ? collectionIds.filter(id => eligible.has(id)) : collectionIds;
   const scanTargets: VecScanTarget[] = scanned ? scanned.map(collectionId => ({ collectionId })) : eligible?.size === 0 ? [] : [{}];
   if (scanTargets.length === 0) return [];
-  const scan = knnVecScanner(db, collectionIds !== undefined, filter);
+  const scan = knnVecScanner(db, collectionIds !== undefined, filter, hasEmbeddingCheckpoints(db) ? model : undefined);
   const resolve = vecDocumentResolver(db, filter);
   const queryVec = new Float32Array(embedding);
   // Bodies are capped at BODY_CAP_CHARS, as in searchFTS, so a large document cannot
@@ -5710,7 +5815,7 @@ export function getHashesForEmbedding(db: Database, model: string = DEFAULT_EMBE
     FROM documents d
     JOIN content c ON d.hash = c.hash
     LEFT JOIN (
-      SELECT hash, model, COUNT(*) AS chunk_count, MAX(total_chunks) AS expected_chunks
+      SELECT hash, model, ${CHECKPOINT_CHUNK_COUNT_SQL} AS chunk_count, MAX(total_chunks) AS expected_chunks
       FROM content_vectors
       WHERE model = ? AND embed_fingerprint = ?
       GROUP BY hash, model, embed_fingerprint
@@ -5874,12 +5979,13 @@ export function insertEmbedding(
   model: string,
   embeddedAt: string,
   totalChunks: number = 1,
-  fingerprint: string = getEmbeddingFingerprint(model)
+  fingerprint: string = getEmbeddingFingerprint(model),
+  planHash: string = "",
 ): void {
   withLazyContentVectorMigration(db, () => {
     db.transaction(() => {
-      db.prepare(`INSERT OR REPLACE INTO content_vectors (hash, seq, pos, model, embed_fingerprint, total_chunks, embedded_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
-        .run(hash, seq, pos, model, fingerprint, totalChunks, embeddedAt);
+      db.prepare(`INSERT OR REPLACE INTO content_vectors (hash, seq, pos, model, embed_fingerprint, total_chunks, embedded_at, chunk_plan_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(hash, seq, pos, model, fingerprint, totalChunks, embeddedAt, planHash);
       for (const collection of activeCollectionsOfHash(db, hash)) {
         upsertPartitionVector(db, hash, seq, allocateCollectionId(db, collection), embedding);
       }
