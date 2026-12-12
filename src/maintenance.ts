@@ -81,10 +81,11 @@ export class Maintenance {
 
   /**
    * Full cleanup: cache, orphaned vectors, vector repack when the table is
-   * mostly holes, inactive docs, orphaned content, FTS optimize, vacuum. Same
-   * sequence as `qmd cleanup`.
+   * mostly holes, inactive docs, orphaned content, FTS optimize, and vacuum
+   * when enough of the file is free (or `forceVacuum`). Same sequence as
+   * `qmd cleanup`.
    */
-  run(): CleanupStats {
-    return runCleanup(this.store.db);
+  run(options: { forceVacuum?: boolean } = {}): CleanupStats {
+    return runCleanup(this.store.db, options);
   }
 }

@@ -258,7 +258,7 @@ export function migrateVectorLayout(db: Database, options: VectorMigrationOption
     try {
       db.exec(`VACUUM`);
     } catch (err) {
-      console.warn(`VACUUM after the vector migration did not run (${err instanceof Error ? err.message : String(err)}); run 'qmd cleanup' to reclaim the space.`);
+      console.warn(`VACUUM after the vector migration did not run (${err instanceof Error ? err.message : String(err)}); run 'qmd cleanup --vacuum' to reclaim the space.`);
     }
   }
   report("done", total);

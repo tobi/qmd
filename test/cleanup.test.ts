@@ -113,6 +113,122 @@ describe("qmd cleanup reclaim (#550)", () => {
   });
 });
 
+describe("qmd cleanup vacuum decision", () => {
+  /** The store's connection, recording each VACUUM it executes. */
+  function recordVacuums(s: Store): { db: Database; vacuums: () => number } {
+    let vacuums = 0;
+    const db: Database = {
+      prepare: (sql: string) => s.db.prepare(sql),
+      transaction: (fn) => s.db.transaction(fn),
+      exec: (sql: string) => {
+        if (/^\s*VACUUM\b/i.test(sql)) vacuums++;
+        s.db.exec(sql);
+      },
+      get inTransaction() { return s.db.inTransaction; },
+      loadExtension: (path: string) => s.db.loadExtension(path),
+      close: () => s.db.close(),
+    };
+    return { db, vacuums: () => vacuums };
+  }
+
+  const pagesOf = (s: Store) => ({
+    pageCount: (s.db.prepare(`PRAGMA page_count`).get() as { page_count: number }).page_count,
+    freePages: (s.db.prepare(`PRAGMA freelist_count`).get() as { freelist_count: number }).freelist_count,
+  });
+
+  /**
+   * Leaves the store at exactly `pageCount` pages with `freePages` of them free.
+   * Each row fills a leaf page, so a table of n >= 2 rows takes n + 1 pages with
+   * its root, and dropping a table of `freePages - 1` rows frees `freePages`.
+   */
+  function padToPages(s: Store, pageCount: number, freePages: number): void {
+    // Keep freed pages on the freelist even where SQLite defaults to auto-vacuum.
+    s.db.exec(`PRAGMA auto_vacuum = NONE; VACUUM`);
+    const pageSize = (s.db.prepare(`PRAGMA page_size`).get() as { page_size: number }).page_size;
+    const rowBytes = Math.floor(pageSize * 0.75);
+    s.db.exec(`CREATE TABLE pad (b BLOB); CREATE TABLE dropped (b BLOB)`);
+    s.db.transaction(() => {
+      const dropped = s.db.prepare(`INSERT INTO dropped VALUES (zeroblob(?))`);
+      for (let i = 0; i < freePages - 1; i++) dropped.run(rowBytes);
+      const pad = s.db.prepare(`INSERT INTO pad VALUES (zeroblob(?))`);
+      while (pagesOf(s).pageCount < pageCount) pad.run(rowBytes);
+    })();
+    s.db.exec(`DROP TABLE dropped`);
+    expect(pagesOf(s)).toEqual({ pageCount, freePages });
+  }
+
+  test("100 free pages of 1,001 (under 10%) are not vacuumed", async () => {
+    const s = await openStore();
+    padToPages(s, 1001, 100);
+    const { db, vacuums } = recordVacuums(s);
+
+    const stats = runCleanup(db);
+
+    expect(vacuums()).toBe(0);
+    expect(stats).toMatchObject({ pages: { pageCount: 1001, freePages: 100 }, vacuumed: false });
+    expect(pagesOf(s)).toEqual({ pageCount: 1001, freePages: 100 });
+    expect(previewCleanup(s.db)).toMatchObject({ pages: { pageCount: 1001, freePages: 100 }, vacuumed: false });
+  });
+
+  test("100 free pages of 1,000 (exactly 10%) are vacuumed", async () => {
+    const s = await openStore();
+    padToPages(s, 1000, 100);
+    expect(previewCleanup(s.db)).toMatchObject({ pages: { pageCount: 1000, freePages: 100 }, vacuumed: true });
+    const { db, vacuums } = recordVacuums(s);
+
+    const stats = runCleanup(db);
+
+    expect(vacuums()).toBe(1);
+    expect(stats).toMatchObject({ pages: { pageCount: 1000, freePages: 100 }, vacuumed: true });
+    expect(pagesOf(s).freePages).toBe(0);
+  });
+
+  /** 400 documents of ~8 KB each, so deleting them frees most of a small store's pages. */
+  async function seedBulk(s: Store): Promise<void> {
+    const now = new Date().toISOString();
+    s.db.transaction(() => {
+      for (let i = 0; i < 400; i++) {
+        const body = `bulk ${i} ` + "lorem ipsum dolor ".repeat(450);
+        const hash = `bulk${String(i).padStart(4, "0")}`;
+        insertContent(s.db, hash, body, now);
+        insertDocument(s.db, "docs", `bulk-${i}.md`, `Bulk ${i}`, hash, now, now);
+      }
+    })();
+  }
+
+  test("a store left mostly free by cleanup's own deletes is vacuumed", async () => {
+    const s = await openStore();
+    await seedBulk(s);
+    s.db.transaction(() => {
+      for (let i = 0; i < 400; i++) deactivateDocument(s.db, "docs", `bulk-${i}.md`);
+    })();
+    // Deactivation already freed the FTS pages; start from none so only cleanup's deletes count,
+    // and keep the pages they free on the freelist even where SQLite defaults to auto-vacuum.
+    s.db.exec(`PRAGMA auto_vacuum = NONE; VACUUM`);
+    expect(pagesOf(s).freePages).toBe(0);
+    const { db, vacuums } = recordVacuums(s);
+
+    const stats = runCleanup(db);
+
+    expect(stats.inactiveDocs).toBe(400);
+    expect(vacuums()).toBe(1);
+    expect(stats.vacuumed).toBe(true);
+    expect(stats.pages.freePages * 2).toBeGreaterThan(stats.pages.pageCount);
+    expect(pagesOf(s).freePages).toBe(0);
+  });
+
+  test("forceVacuum vacuums a store under 10% free", async () => {
+    const s = await openStore();
+    padToPages(s, 1001, 100);
+    const { db, vacuums } = recordVacuums(s);
+
+    const stats = runCleanup(db, { forceVacuum: true });
+
+    expect(vacuums()).toBe(1);
+    expect(stats.vacuumed).toBe(true);
+  });
+});
+
 describe("qmd cleanup vector repack", () => {
   const DIMS = 3;
 

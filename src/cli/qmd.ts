@@ -79,6 +79,8 @@ import {
   countOrphanedVectors,
   previewCleanup,
   runCleanup,
+  VACUUM_MIN_FREE_RATIO,
+  type DatabasePages,
   type VectorTableLayout,
   getCollectionsWithoutContext,
   getTopLevelPathsWithoutContext,
@@ -3016,6 +3018,10 @@ function describeVectorLayout(layout: VectorTableLayout): string {
   return `${layout.chunks} chunks for ${layout.neededChunks} needed, ${Math.round(layout.occupancy * 100)}% useful`;
 }
 
+function describeFreePages(pages: DatabasePages): string {
+  return `${pages.freePages} of ${pages.pageCount} pages free`;
+}
+
 // Resolve -c collection filter: supports single string, array, or undefined.
 // Returns validated collection names (exits on unknown collection).
 function resolveCollectionFilter(raw: string | string[] | undefined, useDefaults: boolean = false): string[] {
@@ -3475,6 +3481,7 @@ function parseCLI() {
       refresh: { type: "boolean" },
       progress: { type: "boolean" },  // qmd pull: show node-llama-cpp download progress bar
       "dry-run": { type: "boolean" },  // cleanup: report what would be removed
+      vacuum: { type: "boolean" },  // cleanup: VACUUM even when little of the file is free
       // Get options
       l: { type: "string" },  // max lines
       from: { type: "string" },  // start line
@@ -4014,7 +4021,8 @@ function showHelp(): void {
   console.log("    --max-batch-mb <n>          - Cap UTF-8 MB loaded into memory per embedding batch");
   console.log("    --timeout <minutes>         - Embed session cap in minutes (0 = no limit; default 30)");
   console.log("  qmd pull [--refresh] [--progress] - Download embedding/generation/rerank models");
-  console.log("  qmd cleanup [--dry-run]       - Drop inactive docs/orphans, compact FTS, vacuum");
+  console.log(`  qmd cleanup [--dry-run]       - Drop inactive docs/orphans, compact FTS, vacuum if >=${Math.round(VACUUM_MIN_FREE_RATIO * 100)}% is free`);
+  console.log("    --vacuum                    - Vacuum however little of the database is free");
   console.log("");
   console.log("Query syntax (qmd query):");
   console.log("  QMD queries are either a single expand query (no prefix) or a multi-line");
@@ -5465,6 +5473,8 @@ if (isMain) {
     case "cleanup": {
       const db = getDb();
       const dryRun = Boolean(cli.values["dry-run"]);
+      const forceVacuum = Boolean(cli.values.vacuum);
+      const minFreePercent = Math.round(VACUUM_MIN_FREE_RATIO * 100);
 
       if (dryRun) {
         const stats = previewCleanup(db);
@@ -5486,13 +5496,17 @@ if (isMain) {
             ? `Would repack the vector table (${describeVectorLayout(stats.vectorLayout)})`
             : `${c.dim}Vector table is packed (${describeVectorLayout(stats.vectorLayout)})${c.reset}`);
         }
-        console.log("Would compact FTS and vacuum the database");
+        console.log("Would compact FTS");
+        console.log(forceVacuum
+          ? `Would vacuum the database (${describeFreePages(stats.pages)} now)`
+          : `Would vacuum the database if at least ${minFreePercent}% of its pages are free after cleanup (${describeFreePages(stats.pages)} now; --vacuum forces it)`);
         closeDb();
         break;
       }
 
       const stats = runCleanup(db, {
         onVectorRepack: (layout) => console.log(`Repacking the vector table (${describeVectorLayout(layout)})...`),
+        forceVacuum,
       });
       console.log(`${c.green}✓${c.reset} Cleared ${stats.cacheCount} cached API responses`);
       if (stats.orphanedVectors > 0) {
@@ -5511,7 +5525,9 @@ if (isMain) {
           ? `${c.green}✓${c.reset} Repacked the vector table (${describeVectorLayout(stats.vectorLayout)})`
           : `${c.dim}Vector table is packed (${describeVectorLayout(stats.vectorLayout)})${c.reset}`);
       }
-      console.log(`${c.green}✓${c.reset} FTS compacted, database vacuumed`);
+      console.log(stats.vacuumed
+        ? `${c.green}✓${c.reset} FTS compacted, database vacuumed (${describeFreePages(stats.pages)} before)`
+        : `${c.green}✓${c.reset} FTS compacted ${c.dim}(vacuum skipped: ${describeFreePages(stats.pages)}, under ${minFreePercent}%; --vacuum forces it)${c.reset}`);
 
       closeDb();
       break;

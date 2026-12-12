@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `qmd cleanup` runs VACUUM only when at least 10% of the database's pages
+  are free after its other steps; `qmd cleanup --vacuum` (SDK:
+  `new Maintenance(store.internal).run({ forceVacuum: true })`) vacuums
+  anyway. On a 2.0 GB index with no free pages, cleanup took 35-39 s, nearly
+  all of it VACUUM, and left a 1.9 GB WAL; it now takes under a second with
+  a warm cache (2.3 s cold). Free pages a skipped VACUUM leaves are reused by
+  later writes.
+
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
