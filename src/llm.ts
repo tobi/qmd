@@ -19,7 +19,7 @@ type NodeLlamaCppModule = {
   getLlamaGpuTypes?: (include?: "supported" | "allValid") => Promise<LlamaGpuMode[]>;
   resolveModelFile: (
     model: string,
-    optionsOrDirectory?: string | { directory?: string; cli?: boolean },
+    optionsOrDirectory?: string | { directory?: string; cli?: boolean; download?: false },
   ) => Promise<string>;
   LlamaChatSession: new (options: { contextSequence: unknown }) => {
     prompt: (prompt: string, options?: Record<string, unknown>) => Promise<string>;
@@ -554,46 +554,42 @@ export async function pullModels(
     let refreshed = false;
     const hfRef = parseHfUri(model);
     const filename = model.split("/").pop();
-    const entries = readdirSync(cacheDir, { withFileTypes: true });
-    const cached = filename
-      ? entries
-          .filter((entry) => entry.isFile() && entry.name.includes(filename))
-          .map((entry) => join(cacheDir, entry.name))
-      : [];
+    const { resolveModelFile } = await loadNodeLlamaCpp();
+    const args = resolveModelFileArgs(cacheDir, options.cli === true);
 
     if (hfRef && filename) {
-      const etagPath = join(cacheDir, `${filename}.etag`);
-      const remoteEtag = await getRemoteEtag(hfRef);
-      const localEtag = existsSync(etagPath)
-        ? readFileSync(etagPath, "utf-8").trim()
-        : null;
-      const shouldRefresh =
-        options.refresh || !remoteEtag || remoteEtag !== localEtag || cached.length === 0;
-
-      if (shouldRefresh) {
-        for (const candidate of cached) {
-          if (existsSync(candidate)) unlinkSync(candidate);
+      // Let the resolver identify the cached repository/file without downloading.
+      // Matching basenames could select a different repository's model.
+      const cachedPath = await resolveModelFile(model, { ...args, download: false, cli: false })
+        .catch(() => null);
+      if (cachedPath && existsSync(cachedPath)) {
+        const etagPath = `${cachedPath}.etag`;
+        const remoteEtag = await getRemoteEtag(hfRef);
+        const localEtag = existsSync(etagPath)
+          ? readFileSync(etagPath, "utf-8").trim()
+          : null;
+        if (options.refresh || !remoteEtag || remoteEtag !== localEtag) {
+          unlinkSync(cachedPath);
+          if (existsSync(etagPath)) unlinkSync(etagPath);
+          refreshed = true;
         }
-        if (existsSync(etagPath)) unlinkSync(etagPath);
-        refreshed = cached.length > 0;
       }
     } else if (options.refresh && filename) {
+      const cached = readdirSync(cacheDir, { withFileTypes: true })
+        .filter((entry) => entry.isFile() && entry.name.includes(filename))
+        .map((entry) => join(cacheDir, entry.name));
       for (const candidate of cached) {
         if (existsSync(candidate)) unlinkSync(candidate);
         refreshed = true;
       }
     }
 
-    const { resolveModelFile } = await loadNodeLlamaCpp();
-    const path = await resolveModelFile(model, resolveModelFileArgs(cacheDir, options.cli === true));
+    const path = await resolveModelFile(model, args);
     validateGgufFile(path, model);
     const sizeBytes = existsSync(path) ? statSync(path).size : 0;
     if (hfRef && filename) {
       const remoteEtag = await getRemoteEtag(hfRef);
-      if (remoteEtag) {
-        const etagPath = join(cacheDir, `${filename}.etag`);
-        writeFileSync(etagPath, remoteEtag + "\n", "utf-8");
-      }
+      if (remoteEtag) writeFileSync(`${path}.etag`, remoteEtag + "\n", "utf-8");
     }
     results.push({ model, path, sizeBytes, refreshed });
   }
