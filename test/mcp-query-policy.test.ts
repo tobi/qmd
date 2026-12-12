@@ -45,14 +45,21 @@ async function request(method: string, params: Record<string, unknown> = {}, tar
     }),
   }));
   expect(response.status, await response.clone().text()).toBe(200);
-  return response.json();
+  return await response.json() as {
+    error?: unknown;
+    result: {
+      tools: { name: string; inputSchema: { properties: Record<string, { default?: unknown }> }; annotations: { readOnlyHint?: boolean } }[];
+      isError?: boolean;
+      structuredContent: { results: unknown[] };
+    };
+  };
 }
 
 describe("MCP split rerank query policy", () => {
   test("publishes two distinct tools with bounded rerank schema", async () => {
     const { result } = await request("tools/list");
-    const query = result.tools.find((tool: { name: string }) => tool.name === "query");
-    const reranked = result.tools.find((tool: { name: string }) => tool.name === "query_reranked");
+    const query = result.tools.find((tool: { name: string }) => tool.name === "query")!;
+    const reranked = result.tools.find((tool: { name: string }) => tool.name === "query_reranked")!;
     expect(query.inputSchema.properties).not.toHaveProperty("rerank");
     expect(query.inputSchema.properties).not.toHaveProperty("candidateLimit");
     expect(reranked).toBeDefined();
@@ -178,7 +185,7 @@ describe("MCP split rerank query policy", () => {
     handler = createMcpHandler(() => createMcpServer(store));
     const { result } = await request("tools/list");
     expect(result.tools.some((tool: { name: string }) => tool.name === "query_reranked")).toBe(false);
-    const query = result.tools.find((tool: { name: string }) => tool.name === "query");
+    const query = result.tools.find((tool: { name: string }) => tool.name === "query")!;
     expect(query.inputSchema.properties.rerank.default).toBe(true);
     await request("tools/call", { name: "query", arguments: { query: "pool" } });
     expect(store.search).toHaveBeenCalledTimes(1);
