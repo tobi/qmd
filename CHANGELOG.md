@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Fill sparse keyword results with lower-ranked matches while preserving strict matches, quoted phrases and exclusions (#1167).
+
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
