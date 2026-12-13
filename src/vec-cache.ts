@@ -6,7 +6,7 @@
  * sessions) by packing normalized vectors from vec0's shadow tables into a
  * collection-grouped SharedArrayBuffer scanned in parallel by unref'd worker
  * threads. Snapshots and matrix builds execute atomically inside one SQLite
- * read transaction. Each snapshot owns its worker pool. The 512 MiB limit
+ * read transaction. Each snapshot owns its worker pool. The limit (default 512 MiB)
  * covers one packed matrix. Workers, mappings and other allocations use
  * additional memory. Invalidation, mismatch or worker exit falls back without
  * hanging in-flight scans.
@@ -17,7 +17,7 @@ import { Worker } from "node:worker_threads";
 import type { Database } from "./db.js";
 import { VEC_ROWS_TABLE, vecLayout } from "./vec-layout.js";
 
-/** Maximum packed matrix size (512 MiB); larger indexes stay on sqlite-vec. */
+/** Default packed matrix limit (512 MiB); larger indexes stay on sqlite-vec. */
 export const VEC_CACHE_MAX_BYTES = 512 * 1024 * 1024;
 /** Below this size sqlite-vec already scans in <1 ms, so caching adds no benefit. */
 export const VEC_CACHE_MIN_VECTORS = 512;
@@ -27,6 +27,23 @@ const WORKER_MIN_VECTORS = 4096;
 const WORKER_IDLE_TIMEOUT_MS = 30_000;
 /** Let external write bursts settle before allocating another packed matrix. */
 const EXTERNAL_WRITE_COOLDOWN_MS = 1_000;
+
+let warnedMaxBytes = false;
+
+/** QMD_VEC_CACHE_MAX_BYTES limits one packed matrix. Zero disables packing.
+ * Unset or empty values use the default. Reject malformed or unsafe byte counts.
+ */
+export function resolveVecCacheMaxBytes(raw: string | undefined): number {
+  const value = raw?.trim();
+  if (!value) return VEC_CACHE_MAX_BYTES;
+  const bytes = Number(value);
+  if (/^[0-9]+$/.test(value) && Number.isSafeInteger(bytes)) return bytes;
+  if (!warnedMaxBytes) {
+    warnedMaxBytes = true;
+    process.stderr.write(`QMD Warning: invalid QMD_VEC_CACHE_MAX_BYTES, using ${VEC_CACHE_MAX_BYTES} bytes.\n`);
+  }
+  return VEC_CACHE_MAX_BYTES;
+}
 
 export interface VecCacheMatch {
   rowid: number;
@@ -69,6 +86,7 @@ interface PackedVecIndex {
 }
 
 interface DbVecCacheState {
+  maxBytes: number;
   queryCount: number;
   generation: number;
   index: PackedVecIndex | null;
@@ -82,7 +100,7 @@ let nextLocalGeneration = 1;
 function getState(db: Database): DbVecCacheState {
   let state = cacheByDb.get(db);
   if (!state) {
-    state = { queryCount: 0, generation: 0, index: null, skipSnapshot: null, externalWrite: null };
+    state = { maxBytes: VEC_CACHE_MAX_BYTES, queryCount: 0, generation: 0, index: null, skipSnapshot: null, externalWrite: null };
     cacheByDb.set(db, state);
   }
   return state;
@@ -820,7 +838,14 @@ export function prepareCachedVecIndex(
   // structural skip decision (small/oversized/non-partitioned DB) without
   // scanning `vector_rows` or opening a transaction.
   const fastSnap = readVecSnapshot(db);
-  if (deferExternalRebuild(state, fastSnap)) return null;
+  const deferred = deferExternalRebuild(state, fastSnap);
+  const maxBytes = resolveVecCacheMaxBytes(process.env.QMD_VEC_CACHE_MAX_BYTES);
+  if (state.maxBytes !== maxBytes) {
+    // Both a packed index and a remembered size rejection depend on this limit.
+    invalidateVecCache(db);
+    state.maxBytes = maxBytes;
+  }
+  if (deferred || maxBytes === 0) return null;
   let index: PackedVecIndex | null;
   if (state.index && snapshotsEqual(state.index.snapshot, fastSnap)) {
     index = state.index;
@@ -849,7 +874,7 @@ export function prepareCachedVecIndex(
       }
 
       const dim = layout.dimensions;
-      const maxAllowedRows = Math.floor(VEC_CACHE_MAX_BYTES / (dim * 4));
+      const maxAllowedRows = Math.floor(maxBytes / (dim * 4));
       if (maxAllowedRows < VEC_CACHE_MIN_VECTORS) {
         if (state.index) {
           disposeIndex(state.index);
@@ -864,7 +889,7 @@ export function prepareCachedVecIndex(
 
       if (!hasRowAtOffset(VEC_CACHE_MIN_VECTORS - 1)) {
         // Drop any previously cached matrix and workers once deletions shrink
-        // the table below threshold instead of retaining up to 512 MiB.
+        // the table below threshold.
         if (state.index) {
           disposeIndex(state.index);
           state.index = null;

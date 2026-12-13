@@ -20,6 +20,7 @@ import {
   prepareCachedVecIndex,
   readVecSnapshot,
   releaseVecCache,
+  resolveVecCacheMaxBytes,
   snapshotsEqual,
   VEC_CACHE_MIN_VECTORS,
 } from "../src/vec-cache.js";
@@ -711,6 +712,67 @@ describe("vec-cache exact parity and invalidation", () => {
       time.mockRestore();
       reader.close();
       writer.close();
+    }
+  });
+});
+
+describe("vector cache ceiling", () => {
+  const original = process.env.QMD_VEC_CACHE_MAX_BYTES;
+
+  afterEach(() => {
+    if (original === undefined) delete process.env.QMD_VEC_CACHE_MAX_BYTES;
+    else process.env.QMD_VEC_CACHE_MAX_BYTES = original;
+  });
+
+  test("rechecks exact byte limits for skipped and warm indexes on the same connection", async () => {
+    const store = createStore(makeTempDb());
+    try {
+      const count = VEC_CACHE_MIN_VECTORS + 1;
+      const bytes = count * 4 * Float32Array.BYTES_PER_ELEMENT;
+      const model = "local-test-embed";
+      store.ensureVecTable(4);
+      seedBackgroundDocs(store, model, new Date().toISOString(), count);
+      const prepare = () => prepareCachedVecIndex(store.db, 4, { forceWarm: true });
+
+      process.env.QMD_VEC_CACHE_MAX_BYTES = String(bytes - 1);
+      expect(prepare()).toBeNull();
+      process.env.QMD_VEC_CACHE_MAX_BYTES = String(bytes);
+      const cached = prepare();
+      expect(cached).not.toBeNull();
+      expect(prepare()?.snapshot).toBe(cached?.snapshot);
+
+      process.env.QMD_VEC_CACHE_MAX_BYTES = "0";
+      expect(prepare()).toBeNull();
+      expect(snapshotsEqual(readVecSnapshot(store.db), cached!.snapshot)).toBe(false);
+      const hits = await searchVec(store.db, "q", model, 5, undefined, undefined, [0, 0, 0, 1]);
+      expect(hits).toHaveLength(5);
+      expect(hits[0]?.score).toBeCloseTo(1);
+      process.env.QMD_VEC_CACHE_MAX_BYTES = " 1073741824 ";
+      expect(prepare()).not.toBeNull();
+      process.env.QMD_VEC_CACHE_MAX_BYTES = String(bytes - 1);
+      expect(prepare()).toBeNull();
+      delete process.env.QMD_VEC_CACHE_MAX_BYTES;
+      expect(prepare()).not.toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
+  test("accepts whole decimal bytes and warns once for invalid limits", () => {
+    const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      expect(resolveVecCacheMaxBytes(undefined)).toBe(536870912);
+      expect(resolveVecCacheMaxBytes("  ")).toBe(536870912);
+      expect(resolveVecCacheMaxBytes("0")).toBe(0);
+      expect(resolveVecCacheMaxBytes(" 1073741824 ")).toBe(1073741824);
+      expect(write).not.toHaveBeenCalled();
+      for (const value of ["1GiB", "-1", "0.1", "1e3", "0x10", "NaN", "Infinity", "9007199254740993", "1GiB"]) {
+        expect(resolveVecCacheMaxBytes(value)).toBe(536870912);
+      }
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(write.mock.calls[0]?.[0]).toContain("QMD_VEC_CACHE_MAX_BYTES");
+    } finally {
+      write.mockRestore();
     }
   });
 });

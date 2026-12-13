@@ -895,6 +895,7 @@ describe("CLI Status Command", () => {
       QMD_EXPAND_CONTEXT_SIZE: "4096",
       QMD_RERANK_CONTEXT_SIZE: "8192",
       QMD_EMBED_CONTEXT_SIZE: "1024",
+      QMD_VEC_CACHE_MAX_BYTES: "0",
       QMD_EDITOR_URI: "vscode://file/{file}:{line}:{col}",
       QMD_SKILLS_DIR: "/tmp/qmd-skills",
       QMD_METAL_KEEP_RESIDENCY: "1",
