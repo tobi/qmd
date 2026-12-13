@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Let strong reranker scores promote documents past the first fused result in hybrid and structured searches (#1168).
+
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.

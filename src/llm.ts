@@ -97,24 +97,14 @@ export function isQwen3EmbeddingModel(modelUri: string): boolean {
  * Format a query for embedding.
  * Uses nomic-style task prefix format for embeddinggemma (default).
  * Uses Qwen3-Embedding instruct format when a Qwen embedding model is active.
- * When `intent` is omitted or blank, output is byte-identical to the baseline
- * template; when provided, it steers the dense query vector toward that domain.
  */
-export function formatQueryForEmbedding(query: string, modelUri?: string, intent?: string): string {
+export function formatQueryForEmbedding(query: string, modelUri?: string): string {
   const uri = modelUri ?? resolveEmbedModel();
-  const cleanIntent = intent?.trim();
-  if (uri.startsWith("remote-openai:") || isRemoteEmbedModel(uri)) {
-    return cleanIntent ? `${query} (${cleanIntent})` : query;
-  }
+  if (uri.startsWith("remote-openai:") || isRemoteEmbedModel(uri)) return query;
   if (isQwen3EmbeddingModel(uri)) {
-    const instruct = cleanIntent
-      ? `Retrieve relevant documents for the given query. Domain context: ${cleanIntent}`
-      : "Retrieve relevant documents for the given query";
-    return `Instruct: ${instruct}\nQuery: ${query}`;
+    return `Instruct: Retrieve relevant documents for the given query\nQuery: ${query}`;
   }
-  return cleanIntent
-    ? `task: search result | intent: ${cleanIntent} | query: ${query}`
-    : `task: search result | query: ${query}`;
+  return `task: search result | query: ${query}`;
 }
 
 /**
