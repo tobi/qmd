@@ -6,9 +6,9 @@
  * sessions) by packing normalized vectors from vec0's shadow tables into a
  * collection-grouped SharedArrayBuffer scanned in parallel by unref'd worker
  * threads. Snapshots and matrix builds execute atomically inside one SQLite
- * read transaction, worker pools are owned per PackedVecIndex snapshot, memory
- * is capped at 512 MiB (streaming chunks during pack to avoid 2x RAM spikes),
- * and any invalidation, mismatch, or worker exit falls back safely without
+ * read transaction. Each snapshot owns its worker pool. The 512 MiB limit
+ * covers one packed matrix. Workers, mappings and other allocations use
+ * additional memory. Invalidation, mismatch or worker exit falls back without
  * hanging in-flight scans.
  */
 
@@ -25,6 +25,8 @@ export const VEC_CACHE_MIN_VECTORS = 512;
 const WORKER_MIN_VECTORS = 4096;
 /** Terminate idle workers after 30s so idle connections retain zero threads. */
 const WORKER_IDLE_TIMEOUT_MS = 30_000;
+/** Let external write bursts settle before allocating another packed matrix. */
+const EXTERNAL_WRITE_COOLDOWN_MS = 1_000;
 
 export interface VecCacheMatch {
   rowid: number;
@@ -71,6 +73,7 @@ interface DbVecCacheState {
   generation: number;
   index: PackedVecIndex | null;
   skipSnapshot: VecCacheSnapshot | null;
+  externalWrite: { dataVersion: number; stableSince: number } | null;
 }
 
 const cacheByDb = new WeakMap<Database, DbVecCacheState>();
@@ -79,7 +82,7 @@ let nextLocalGeneration = 1;
 function getState(db: Database): DbVecCacheState {
   let state = cacheByDb.get(db);
   if (!state) {
-    state = { queryCount: 0, generation: 0, index: null, skipSnapshot: null };
+    state = { queryCount: 0, generation: 0, index: null, skipSnapshot: null, externalWrite: null };
     cacheByDb.set(db, state);
   }
   return state;
@@ -462,6 +465,24 @@ function disposeIndex(index: PackedVecIndex | null): void {
   terminateIndexWorkers(index);
 }
 
+/** Discard externally stale matrices immediately; fall back until the observed
+ * data version has stayed unchanged for a short interval across requests.
+ * Every renewed commit restarts the interval, including during fallback.
+ */
+function deferExternalRebuild(state: DbVecCacheState, snapshot: VecCacheSnapshot): boolean {
+  if (!state.externalWrite && (!state.index || state.index.snapshot.dataVersion === snapshot.dataVersion)) {
+    return false;
+  }
+  const now = performance.now();
+  if (!state.externalWrite || state.externalWrite.dataVersion !== snapshot.dataVersion) {
+    state.externalWrite = { dataVersion: snapshot.dataVersion, stableSince: now };
+    disposeIndex(state.index);
+    state.index = null;
+    return true;
+  }
+  return now - state.externalWrite.stableSince < EXTERNAL_WRITE_COOLDOWN_MS;
+}
+
 function scheduleWorkerIdleCleanup(index: PackedVecIndex): void {
   if (index.idleTimer) clearTimeout(index.idleTimer);
   if (index.disposed || index.workers.length === 0) return;
@@ -799,6 +820,7 @@ export function prepareCachedVecIndex(
   // structural skip decision (small/oversized/non-partitioned DB) without
   // scanning `vector_rows` or opening a transaction.
   const fastSnap = readVecSnapshot(db);
+  if (deferExternalRebuild(state, fastSnap)) return null;
   let index: PackedVecIndex | null;
   if (state.index && snapshotsEqual(state.index.snapshot, fastSnap)) {
     index = state.index;
@@ -810,6 +832,8 @@ export function prepareCachedVecIndex(
     // writes never tear reads.
     index = db.transaction((): PackedVecIndex | null => {
       const snapshot = readVecSnapshot(db);
+      if (deferExternalRebuild(state, snapshot)) return null;
+      state.externalWrite = null;
       if (state.index && snapshotsEqual(state.index.snapshot, snapshot)) {
         return state.index;
       }
@@ -945,6 +969,7 @@ export function releaseVecCache(db: Database): void {
   // handles never reset generation back to 0 (preventing ABA snapshot matches).
   state.generation = nextLocalGeneration++;
   state.queryCount = 0;
+  state.externalWrite = null;
   state.skipSnapshot = null;
   disposeIndex(state.index);
   state.index = null;

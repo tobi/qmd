@@ -145,6 +145,121 @@ describe("vec-cache exact parity and invalidation", () => {
     store.close();
   });
 
+  test("external cache-write bursts use fresh sqlite-vec results and rewarm after quiescence", async () => {
+    const dbPath = makeTempDb();
+    const store = createStore(dbPath);
+    const now = new Date().toISOString();
+    const model = "local-test-embed";
+    store.ensureVecTable(4);
+    seedBackgroundDocs(store, model, now, VEC_CACHE_MIN_VECTORS);
+    const writer = openDatabase(dbPath);
+    loadSqliteVec(writer);
+    let clock = 0;
+    const time = vi.spyOn(performance, "now").mockImplementation(() => clock);
+    const originalPrepare = store.db.prepare.bind(store.db);
+    let packs = 0;
+    store.db.prepare = ((sql: string) => {
+      if (sql.includes("vector_chunks00")) packs++;
+      return originalPrepare(sql);
+    }) as typeof store.db.prepare;
+    const query = [1, 0, 0, 0];
+    try {
+      expect(prepareCachedVecIndex(store.db, 4, { forceWarm: true })).not.toBeNull();
+      expect(packs).toBe(1);
+      store.db.prepare("INSERT INTO llm_cache VALUES (?, ?, ?)").run("local", "result", 0);
+      expect(prepareCachedVecIndex(store.db, 4)).not.toBeNull();
+      expect(packs).toBe(1);
+
+      for (let burst = 0; burst < 4; burst++) {
+        clock += 900;
+        writer.prepare("INSERT INTO llm_cache VALUES (?, ?, ?)").run(`external-${burst}`, "result", 0);
+        if (burst === 1) insertEmbedding(writer, "bg_0", 0, 0, unitVec(1, 0, 0, 0), model, now);
+        // Repeated searches/subqueries and forceWarm must not repack within a burst.
+        for (let subquery = 0; subquery < 3; subquery++) {
+          const results = await searchVec(store.db, "q", model, 1, "bg", undefined, query);
+          if (burst >= 1) {
+            expect(results[0]?.filepath).toBe("qmd://bg/bg_0.md");
+            expect(results[0]?.score).toBeCloseTo(1, 5);
+          }
+          expect(prepareCachedVecIndex(store.db, 4, { forceWarm: true })).toBeNull();
+        }
+        expect(packs).toBe(1);
+      }
+      clock += 999;
+      expect(prepareCachedVecIndex(store.db, 4, { forceWarm: true })).toBeNull();
+      clock++;
+      const recovered = prepareCachedVecIndex(store.db, 4);
+      expect(recovered).not.toBeNull();
+      expect(packs).toBe(2);
+      expect((await recovered!.scan(query, 1))[0]?.distance).toBeCloseTo(0, 5);
+      expect((await searchVec(store.db, "q", model, 1, "bg", undefined, query))[0]?.filepath).toBe("qmd://bg/bg_0.md");
+      expect(packs).toBe(2);
+
+      writer.prepare("INSERT INTO llm_cache VALUES (?, ?, ?)").run("renewed", "result", 0);
+      expect(prepareCachedVecIndex(store.db, 4)).toBeNull();
+      clock += 1000;
+      expect(prepareCachedVecIndex(store.db, 4)).not.toBeNull();
+      expect(packs).toBe(3);
+    } finally {
+      store.db.prepare = originalPrepare;
+      time.mockRestore();
+      releaseVecCache(writer);
+      writer.close();
+      store.close();
+    }
+  });
+
+  test("external cooldown preserves structural skips and bypasses caller transactions", () => {
+    const dbPath = makeTempDb();
+    const store = createStore(dbPath);
+    store.ensureVecTable(4);
+    const writer = openDatabase(dbPath);
+    loadSqliteVec(writer);
+    let clock = 0;
+    const time = vi.spyOn(performance, "now").mockImplementation(() => clock);
+    const originalPrepare = store.db.prepare.bind(store.db);
+    const sqlReads: string[] = [];
+    store.db.prepare = ((sql: string) => {
+      sqlReads.push(sql);
+      return originalPrepare(sql);
+    }) as typeof store.db.prepare;
+    try {
+      expect(prepareCachedVecIndex(store.db, 4)).toBeNull();
+      writer.prepare("INSERT INTO llm_cache VALUES (?, ?, ?)").run("skip", "result", 0);
+      expect(prepareCachedVecIndex(store.db, 4)).toBeNull();
+      sqlReads.length = 0;
+      expect(prepareCachedVecIndex(store.db, 4)).toBeNull();
+      expect(sqlReads.some(sql => sql.includes("vector_rows"))).toBe(false);
+
+      const now = new Date().toISOString();
+      const model = "local-test-embed";
+      // A structural skip must not delay warming after external vector growth.
+      writer.transaction(() => {
+        for (let i = 0; i < VEC_CACHE_MIN_VECTORS; i++) {
+          insertContent(writer, `bg_${i}`, "background", now);
+          insertDocument(writer, "bg", `bg_${i}.md`, "background", `bg_${i}`, now, now);
+          insertEmbedding(writer, `bg_${i}`, 0, 0, unitVec(0, 0, 0, 1), model, now);
+        }
+      })();
+      expect(prepareCachedVecIndex(store.db, 4, { forceWarm: true })).not.toBeNull();
+      writer.prepare("INSERT INTO llm_cache VALUES (?, ?, ?)").run("pending", "result", 0);
+      expect(prepareCachedVecIndex(store.db, 4)).toBeNull();
+      clock += 1000;
+      store.db.transaction(() => {
+        sqlReads.length = 0;
+        expect(prepareCachedVecIndex(store.db, 4, { forceWarm: true })).toBeNull();
+        expect(sqlReads).toEqual([]);
+      })();
+      expect(prepareCachedVecIndex(store.db, 4)).not.toBeNull();
+    } finally {
+      store.db.prepare = originalPrepare;
+      time.mockRestore();
+      releaseVecCache(writer);
+      writer.close();
+      store.close();
+    }
+  });
+
   test("scanBatch produces identical matches and distances to sequential scan", async () => {
     const dbPath = makeTempDb();
     const store = createStore(dbPath);
@@ -515,6 +630,8 @@ describe("vec-cache exact parity and invalidation", () => {
     const now = new Date().toISOString();
     const model = "local-test-embed";
     const terminateSpy = vi.spyOn(Worker.prototype, "terminate");
+    let clock = 0;
+    const time = vi.spyOn(performance, "now").mockImplementation(() => clock);
 
     try {
       writer.ensureVecTable(4);
@@ -539,11 +656,13 @@ describe("vec-cache exact parity and invalidation", () => {
       expect(prepareCachedVecIndex(reader, 4, { forceWarm: true })).toBeNull();
       expect(terminateSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
 
-      // Calling with the new matching dim=8 must still warm cleanly (skipSnapshot not poisoned).
+      // After external writes settle, a matching dimension can warm (no poisoned skip).
+      clock += 1000;
       expect(prepareCachedVecIndex(reader, 8, { forceWarm: true })).not.toBeNull();
     } finally {
       releaseVecCache(reader);
       terminateSpy.mockRestore();
+      time.mockRestore();
       reader.close();
       writer.close();
     }
