@@ -719,6 +719,8 @@ describe("Apple Silicon Metal workarounds", () => {
         enabled: false,
       })
     ).toEqual({});
+  });
+});
 
 describe("LlamaCpp expand context size config", () => {
   const defaultExpandContextSize = 2048;

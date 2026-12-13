@@ -5481,6 +5481,37 @@ describe.skipIf(!!process.env.CI)("LlamaCpp Integration", () => {
       await cleanupTestDb(store);
     }
   });
+
+  test("rethrows abort errors instead of falling back to retrieval order", async () => {
+    const store = await createTestStore();
+    const controller = new AbortController();
+    const abortError = new Error("Aborted");
+    abortError.name = "AbortError";
+
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const llmSpy = vi.spyOn(llmModule, "getDefaultLlamaCpp").mockReturnValue({
+      rerank: vi.fn(async () => {
+        controller.abort(abortError);
+        throw abortError;
+      }),
+    } as any);
+
+    try {
+      const docs = [
+        { file: "doc1.md", text: "First candidate" },
+        { file: "doc2.md", text: "Second candidate" },
+      ];
+
+      await expect(
+        store.rerank("aborted", docs, undefined, undefined, controller.signal)
+      ).rejects.toBe(abortError);
+      expect(stderrSpy).not.toHaveBeenCalled();
+    } finally {
+      stderrSpy.mockRestore();
+      llmSpy.mockRestore();
+      await cleanupTestDb(store);
+    }
+  });
 });
 
 // =============================================================================

@@ -6033,6 +6033,9 @@ export async function rerank(query: string, documents: { file: string; text: str
         signal?.throwIfAborted();
       })();
     } catch (error) {
+      if (signal?.aborted) {
+        throw error;
+      }
       process.stderr.write(
         `QMD Warning: rerank unavailable (${error instanceof Error ? error.message : String(error)}), using retrieval order.\n`
       );
