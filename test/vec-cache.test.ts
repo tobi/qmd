@@ -100,6 +100,52 @@ describe("vec-cache exact parity and invalidation", () => {
     store.close();
   });
 
+  test("cached single and batched searches preserve sqlite-vec membership at a tied cutoff", async () => {
+    const store = createStore(makeTempDb());
+    try {
+      const model = "local-test-embed";
+      const now = new Date().toISOString();
+      const query = [1, 0, 0, 0];
+      store.ensureVecTable(4);
+      store.db.transaction(() => {
+        // Reverse insertion order so rowid and filepath tie breakers disagree.
+        for (let i = VEC_CACHE_MIN_VECTORS; i > 0; i--) {
+          const hash = `tied-${i}`;
+          const path = `${String(i).padStart(4, "0")}.md`;
+          insertContent(store.db, hash, path, now);
+          insertDocument(store.db, "docs", path, path, hash, now, now);
+          insertEmbedding(store.db, hash, 0, 0, new Float32Array(query), model, now);
+        }
+      })();
+      Object.assign(store, {
+        llm: {
+          embedModelName: model,
+          embedBatch: async () => [1, 2].map(() => ({ embedding: query, model })),
+        },
+      });
+      const run = async () => {
+        const single = await searchVec(store.db, "x", model, 5, undefined, undefined, query);
+        const batch = await structuredSearch(store, [
+          { type: "vec", query: "x" }, { type: "vec", query: "y" },
+        ], { limit: 5, skipRerank: true, collections: ["docs"] });
+        return { single: single.map(r => r.filepath), batch: batch.map(r => r.file) };
+      };
+      expect(prepareCachedVecIndex(store.db, 4, { forceWarm: true })).not.toBeNull();
+      const cached = await run();
+      expect(cached.single).toHaveLength(5);
+      expect(cached.batch).toHaveLength(5);
+      // Caller-owned transactions always bypass the cache.
+      store.db.exec("BEGIN");
+      try {
+        expect(cached).toEqual(await run());
+      } finally {
+        store.db.exec("ROLLBACK");
+      }
+    } finally {
+      store.close();
+    }
+  });
+
   test("invalidates on same-connection insertEmbedding and cross-connection writes", async () => {
     const dbPath = makeTempDb();
     const store = createStore(dbPath);

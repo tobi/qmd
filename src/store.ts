@@ -5579,6 +5579,22 @@ function vecDocumentResolver(db: Database, filter?: MetadataFilter): (matches: r
 }
 
 /**
+ * The heap and sqlite-vec can retain different rows at an equal-distance
+ * cutoff. If the last requested document reaches that boundary, let sqlite-vec
+ * select the rows before resolving filepath ties. Keep widening short lists.
+ */
+function needsSqliteTieBreak(
+  matches: readonly VecCacheMatch[],
+  docs: readonly VecDocumentMatch[],
+  k: number,
+  limit: number,
+): boolean {
+  if (matches.length < k) return false;
+  if (docs.length < limit) return k === SQLITE_VEC_MAX_K;
+  return docs[limit - 1]?.distance === matches[k - 1]?.distance;
+}
+
+/**
  * Nearest documents of one scan target. The first KNN asks for three chunks
  * per requested document. Chunks of one long document can still fill every
  * slot, so while the matches collapse into fewer than `limit` documents and
@@ -5742,6 +5758,7 @@ export async function searchVec(db: Database, query: string, model: string, limi
             const matches = targetMatches[ti]!;
             const docs = resolve(matches);
             const vecK = targetK[ti]!;
+            if (needsSqliteTieBreak(matches, docs, vecK, limit)) return { kind: "fallback" };
             if (docs.length < limit && matches.length >= vecK && vecK < SQLITE_VEC_MAX_K) {
               widen.push(ti);
             } else {
@@ -5842,6 +5859,7 @@ async function searchVecBatchCached(
           const matches = queryTargetMatches[ti]![qi]!;
           const vecK = queryTargetK[ti]![qi]!;
           const docs = resolve(matches);
+          if (needsSqliteTieBreak(matches, docs, vecK, limit)) return { kind: "fallback" };
           if (docs.length < limit && matches.length >= vecK && vecK < SQLITE_VEC_MAX_K) {
             widen.push([ti, qi]);
           } else {
