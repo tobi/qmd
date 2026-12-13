@@ -924,12 +924,16 @@ describe("LlamaCpp resource lifecycle", () => {
     const previous = process.env.QMD_FORCE_CPU;
     process.env.QMD_FORCE_CPU = "1";
     try {
-      for (const [gpu, initial, expected] of [
-        [false, available + 1, available],
-        [false, 1, 1],
-        ["metal", 0, available],
+      const fewerCores = Math.max(1, Math.floor(available / 2));
+      for (const [gpu, cpuMathCores, initial, expected] of [
+        [false, available + 1, available + 1, available],
+        [false, available + 1, 1, 1],
+        ["metal", available + 1, 0, available],
+        ["metal", fewerCores, 0, fewerCores],
       ] as const) {
-        const runtime: Pick<Llama, "gpu" | "cpuMathCores" | "maxThreads" | "dispose"> = { gpu, cpuMathCores: available + 1, maxThreads: initial, dispose: async () => {} };
+        const runtime: Pick<Llama, "gpu" | "cpuMathCores" | "maxThreads" | "dispose"> = {
+          gpu, cpuMathCores, maxThreads: initial, dispose: async () => {},
+        };
         setNodeLlamaCppModuleForTest({
           LlamaLogLevel: { error: "error" },
           getLlama: async () => runtime as Llama,

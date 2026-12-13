@@ -1433,7 +1433,11 @@ export class LlamaCpp implements LLM {
       // mask. Bound the shared thread pool before any context requests threads.
       if (llama.gpu === false || this.isCpuOffloadForced()) {
         const available = availableParallelism();
-        if (available < (llama.maxThreads || llama.cpuMathCores)) {
+        // Packaged GPU bindings can run on CPU with maxThreads=0 (unlimited).
+        // Without a shared limit, every active context can claim all math cores.
+        if (llama.maxThreads === 0) {
+          llama.maxThreads = Math.min(available, llama.cpuMathCores || available);
+        } else if (llama.maxThreads > available) {
           llama.maxThreads = available;
         }
       }
