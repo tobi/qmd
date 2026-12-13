@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Reuse local query expansion contexts and balance reranking work across CPU contexts. Use one ranking context on GPU (#1165).
+
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.

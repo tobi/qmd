@@ -19,6 +19,8 @@
  */
 
 import { describe, test, expect, afterEach } from "vitest";
+import { availableParallelism } from "os";
+import type { Llama } from "node-llama-cpp";
 import {
   LlamaCpp,
   setNodeLlamaCppModuleForTest,
@@ -683,6 +685,90 @@ describe("LlamaCpp resource lifecycle", () => {
     }
   });
 
+  test("session expansion preserves the original grammar, 600-token budget, and lexical option", async () => {
+    const llm = new LlamaCpp({ inactivityTimeoutMs: 0 });
+    const seam = internals(llm);
+    seam._ciMode = false;
+    const grammars: string[] = [];
+    const grammar = { name: "expansion" };
+    const prompts: { text: string; options: Record<string, unknown> | undefined }[] = [];
+    const sequence = {
+      nextTokenIndex: 0,
+      disposed: false,
+      clearHistory: async () => { sequence.nextTokenIndex = 0; },
+      dispose: async () => { sequence.disposed = true; },
+    };
+    let contextCreations = 0;
+    const fakeLlama = {
+      createGrammar: async (options: { grammar: string }) => {
+        grammars.push(options.grammar);
+        return grammar;
+      },
+      dispose: async () => {},
+    };
+    seam.llama = fakeLlama;
+    seam.ensureLlama = async () => fakeLlama;
+    seam.ensureGenerateModel = async () => ({
+      createContext: async () => {
+        contextCreations++;
+        return { getSequence: () => sequence, dispose: async () => {} };
+      },
+      dispose: async () => {},
+    });
+    const lines = [
+      "lex: alpha exact", "vec: alpha meaning", "hyde: alpha explanation",
+      "vec: alpha second", "lex: alpha alternative", "vec: alpha third",
+      "hyde: alpha seventh",
+    ];
+    setNodeLlamaCppModuleForTest({
+      LlamaLogLevel: { error: "error" },
+      resolveModelFile: async () => "",
+      getLlama: async () => { throw new Error("unexpected native runtime initialization"); },
+      LlamaChatSession: class {
+        async prompt(text: string, options?: Record<string, unknown>) {
+          prompts.push({ text, options });
+          sequence.nextTokenIndex = 42;
+          return lines.join("\n") + "\n";
+        }
+        dispose() {}
+      },
+    });
+    try {
+      await withLLMSessionForLlm(llm, async session => {
+        const full = await session.expandQuery("alpha", { context: "private caller intent" });
+        expect(full).toEqual(lines.map(line => {
+          const [type, text] = line.split(": ");
+          return { type, text };
+        }));
+        const semantic = await session.expandQuery("alpha", { includeLexical: false });
+        expect(semantic).toEqual(full.filter(query => query.type !== "lex"));
+      });
+      expect(grammars.map(value => value.trim().split("\n").map(line => line.trim()))).toEqual([[
+        "root ::= line+",
+        'line ::= type ": " content "\\n"',
+        'type ::= "lex" | "vec" | "hyde"',
+        'content ::= [^\\n]+',
+      ]]);
+      expect(contextCreations).toBe(1);
+      expect(prompts).toHaveLength(2);
+      for (const prompt of prompts) {
+        expect(prompt.text).toBe("/no_think Expand this search query: alpha");
+        expect(prompt.options).toEqual({
+          grammar,
+          maxTokens: 600,
+          temperature: 0.7,
+          topK: 20,
+          topP: 0.8,
+          repeatPenalty: { lastTokens: 64, presencePenalty: 0.5 },
+        });
+      }
+    } finally {
+      await llm.dispose();
+      setNodeLlamaCppModuleForTest(null);
+    }
+    expect(sequence.disposed).toBe(true);
+  });
+
   test("expandQuery serializes overlapping concurrent calls and computeParallelism caps CPU large models at 2", async () => {
     const llm = new LlamaCpp({ inactivityTimeoutMs: 0 });
     const seam = internals(llm);
@@ -708,6 +794,9 @@ describe("LlamaCpp resource lifecycle", () => {
 
     let inFlight = 0;
     let maxInFlight = 0;
+    const firstPromptStarted = deferred();
+    const finishFirstPrompt = deferred();
+    let promptCalls = 0;
     const seq = {
       nextTokenIndex: 0,
       disposed: false,
@@ -731,7 +820,12 @@ describe("LlamaCpp resource lifecycle", () => {
         async prompt(promptText: string) {
           inFlight++;
           maxInFlight = Math.max(maxInFlight, inFlight);
-          await new Promise(resolve => setTimeout(resolve, 15));
+          promptCalls++;
+          if (promptCalls === 1) {
+            firstPromptStarted.resolve();
+            await finishFirstPrompt.promise;
+          }
+          expect(seq.disposed).toBe(false);
           inFlight--;
           const term = promptText.includes("q2") ? "q2" : "q1";
           return `lex: ${term} concurrent\nvec: ${term} concurrent\n`;
@@ -740,13 +834,24 @@ describe("LlamaCpp resource lifecycle", () => {
       },
     });
     try {
-      const [a, b] = await Promise.all([llm.expandQuery("q1"), llm.expandQuery("q2")]);
+      const expansions = Promise.all([llm.expandQuery("q1"), llm.expandQuery("q2")]);
+      await firstPromptStarted.promise;
+      const disposal = llm.dispose();
+      await flushMicrotasks();
+      expect(seq.disposed).toBe(false);
+      expect(promptCalls).toBe(1);
+      finishFirstPrompt.resolve();
+      const [a, b] = await expansions;
+      await disposal;
+      expect(seq.disposed).toBe(true);
+      expect(promptCalls).toBe(2);
       expect(a.some(q => q.text.includes("concurrent"))).toBe(true);
       expect(b.some(q => q.text.includes("concurrent"))).toBe(true);
       expect(maxInFlight).toBe(1);
     } finally {
-      setNodeLlamaCppModuleForTest(null);
+      finishFirstPrompt.resolve();
       await llm.dispose();
+      setNodeLlamaCppModuleForTest(null);
     }
   });
 
@@ -814,7 +919,39 @@ describe("LlamaCpp resource lifecycle", () => {
     await llm.dispose();
   });
 
-  test("ensureRerankContexts uses single batchSize=1024 context on GPU and pooled default contexts on CPU", async () => {
+  test("CPU runtime respects process affinity without raising an existing thread limit", async () => {
+    const available = availableParallelism();
+    const previous = process.env.QMD_FORCE_CPU;
+    process.env.QMD_FORCE_CPU = "1";
+    try {
+      for (const [gpu, initial, expected] of [
+        [false, available + 1, available],
+        [false, 1, 1],
+        ["metal", 0, available],
+      ] as const) {
+        const runtime: Pick<Llama, "gpu" | "cpuMathCores" | "maxThreads" | "dispose"> = { gpu, cpuMathCores: available + 1, maxThreads: initial, dispose: async () => {} };
+        setNodeLlamaCppModuleForTest({
+          LlamaLogLevel: { error: "error" },
+          getLlama: async () => runtime as Llama,
+          resolveModelFile: async () => { throw new Error("unexpected model load"); },
+          LlamaChatSession: class { async prompt(): Promise<string> { throw new Error("unexpected prompt"); } },
+        });
+        const llm = new LlamaCpp({ inactivityTimeoutMs: 0 });
+        try {
+          await internals(llm).ensureLlama();
+          expect(runtime.maxThreads).toBe(expected);
+        } finally {
+          await llm.dispose();
+        }
+      }
+    } finally {
+      setNodeLlamaCppModuleForTest(null);
+      if (previous === undefined) delete process.env.QMD_FORCE_CPU;
+      else process.env.QMD_FORCE_CPU = previous;
+    }
+  });
+
+  test("rerank creates a single default context on GPU and pooled default contexts on CPU", async () => {
     const prevForceCpu = process.env.QMD_FORCE_CPU;
     const prevLlamaGpu = process.env.QMD_LLAMA_GPU;
     delete process.env.QMD_FORCE_CPU;
@@ -823,17 +960,38 @@ describe("LlamaCpp resource lifecycle", () => {
       const gpuCalls: Record<string, unknown>[] = [];
       const gpuLlm = new LlamaCpp({ inactivityTimeoutMs: 0 });
       const gpuSeam = internals(gpuLlm);
+      gpuSeam._ciMode = false;
       gpuSeam.llama = { gpu: "vulkan", dispose: async () => {} };
+      const scoredTexts: string[][] = [];
       gpuSeam.ensureRerankModel = async () => ({
+        tokenize: (text: string) => Array.from({ length: text.length }, () => 1),
+        detokenize: (tokens: readonly number[]) => "x".repeat(tokens.length),
         createRankingContext: async (opts: Record<string, unknown>) => {
           gpuCalls.push(opts);
-          return { dispose: async () => {} };
+          return {
+            rankAll: async (_query: string, texts: string[]) => {
+              scoredTexts.push(texts);
+              return texts.map(text => text === "alpha" ? 0.9 : 0.2);
+            },
+            dispose: async () => {},
+          };
         },
         dispose: async () => {},
       });
       gpuSeam.computeParallelism = async () => 4;
-      await gpuSeam.ensureRerankContexts();
-      expect(gpuCalls).toEqual([{ contextSize: 4096, batchSize: 1024 }]);
+      const documents = [
+        { file: "alpha.md", text: "alpha" },
+        { file: "beta.md", text: "beta" },
+      ];
+      const first = await gpuLlm.rerank("query", documents);
+      const second = await gpuLlm.rerank("query", documents);
+      expect(first.results).toEqual([
+        { file: "alpha.md", score: 0.9, index: 0 },
+        { file: "beta.md", score: 0.2, index: 1 },
+      ]);
+      expect(second).toEqual(first);
+      expect(scoredTexts).toEqual([["alpha", "beta"], ["alpha", "beta"]]);
+      expect(gpuCalls).toEqual([{ contextSize: 4096 }]);
       await gpuLlm.dispose();
 
       const cpuCalls: Record<string, unknown>[] = [];

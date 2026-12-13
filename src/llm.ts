@@ -75,7 +75,7 @@ export async function withNativeStdoutRedirectedToStderr<T>(fn: () => Promise<T>
   }
 }
 
-import { homedir } from "os";
+import { availableParallelism, homedir } from "os";
 import { dirname, join } from "path";
 import { accessSync, constants, existsSync, mkdirSync, statSync, unlinkSync, readdirSync, readFileSync, writeFileSync, openSync, readSync, closeSync } from "fs";
 import { createRequire } from "node:module";
@@ -1429,6 +1429,14 @@ export class LlamaCpp implements LLM {
         }
       }
 
+      // Native core detection can see the whole host inside a CPU affinity
+      // mask. Bound the shared thread pool before any context requests threads.
+      if (llama.gpu === false || this.isCpuOffloadForced()) {
+        const available = availableParallelism();
+        if (available < (llama.maxThreads || llama.cpuMathCores)) {
+          llama.maxThreads = available;
+        }
+      }
       if (llama.gpu === false && !noGpuAccelerationWarningShown) {
         noGpuAccelerationWarningShown = true;
         process.stderr.write(
@@ -1518,9 +1526,7 @@ export class LlamaCpp implements LLM {
     }
 
     // CPU: split cores across contexts. At least 4 threads per context.
-    // Very large models (>2 GB per context estimate, e.g. 8B embedding models)
-    // are DDR bandwidth bound on CPU, so capping at 2 contexts doubles per-query
-    // thread count and halves cold-start/RAM overhead without hurting batching.
+    // Limit simultaneous large embedding contexts to reduce memory pressure.
     const cores = llama.cpuMathCores || 4;
     const maxContexts = Math.floor(cores / 4);
     const cap = perContextMB > 2000 ? 2 : 4;
@@ -1706,19 +1712,14 @@ export class LlamaCpp implements LLM {
       const model = await this.ensureRerankModel();
       const isGpu = Boolean(this.llama?.gpu) && !this.isCpuOffloadForced();
       // On GPU backends (Vulkan/CUDA/Metal), concurrent ranking contexts contend
-      // on the single device queue and waste VRAM, while one context with
-      // batchSize<=1024 evaluates ~350-500 token rerank prompts in a single
-      // prefill pass (~28% faster on RTX 5090 Vulkan than 4x512 contexts).
-      // On CPU (including forced CPU over a packaged GPU binding), keep multiple
-      // contexts with default batchSize=512 and leave `threads` unset so
-      // ThreadsSplitter shares cores dynamically.
+      // on the single device queue and waste VRAM. On CPU (including forced
+      // CPU over a packaged GPU binding), keep multiple contexts and leave
+      // `threads` unset so ThreadsSplitter shares cores dynamically.
       const n = isGpu ? 1 : Math.min(await this.computeParallelism(1000), 4);
-      const gpuBatchSize = Math.min(1024, LlamaCpp.RERANK_CONTEXT_SIZE);
       for (let i = 0; i < n; i++) {
         try {
           this.rerankContexts.push(await model.createRankingContext({
             contextSize: LlamaCpp.RERANK_CONTEXT_SIZE,
-            ...(isGpu ? { batchSize: gpuBatchSize } : {}),
           }));
         } catch (error) {
           if (this.rerankContexts.length === 0) {
@@ -2048,10 +2049,8 @@ export class LlamaCpp implements LLM {
     try {
       if (!this.expandGrammar) {
         this.expandGrammar = await llama.createGrammar({
-          // Cap at 6 expansion lines so sampling loops cannot emit 15+ noisy
-          // lines and blow up downstream embed/vector latency.
           grammar: `
-          root ::= line line? line? line? line? line?
+          root ::= line+
           line ::= type ": " content "\\n"
           type ::= "lex" | "vec" | "hyde"
           content ::= [^\\n]+
@@ -2093,7 +2092,7 @@ export class LlamaCpp implements LLM {
       // DO NOT use greedy decoding (temp=0) - causes infinite loops
       const result = await chatSession.prompt(prompt, {
         grammar: this.expandGrammar,
-        maxTokens: 220,
+        maxTokens: 600,
         temperature: 0.7,
         topK: 20,
         topP: 0.8,
