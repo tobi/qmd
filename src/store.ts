@@ -165,6 +165,18 @@ const BODY_CAP_CHARS = 262_144;
 function cappedBodySql(column: string): string {
   return `CASE WHEN length(CAST(${column} AS BLOB)) <= ${BODY_CAP_CHARS} THEN ${column} ELSE substr(${column}, 1, ${BODY_CAP_CHARS}) END`;
 }
+
+/**
+ * The whole text of a search result whose body may have been capped (see
+ * cappedBodySql). Call it only for the results actually shown, so a snippet can
+ * come from past the cap; a body under the cap is returned as it is.
+ */
+export function uncappedBody(db: Database, result: { body?: string; hash?: string }): string {
+  const body = result.body ?? "";
+  if (body.length < BODY_CAP_CHARS || !result.hash) return body;
+  const row = db.prepare(`SELECT doc FROM content WHERE hash = ?`).get(result.hash) as { doc: string } | undefined;
+  return row?.doc && row.doc.length > body.length ? row.doc : body;
+}
 export const DEFAULT_EMBED_MAX_DOCS_PER_BATCH = 64;
 export const DEFAULT_EMBED_MAX_BATCH_BYTES = 64 * 1024 * 1024; // 64MB
 export const DEFAULT_EMBED_MAX_DURATION_MS = 30 * 60 * 1000; // 30 minutes; see EmbedOptions.maxDurationMs

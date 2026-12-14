@@ -5,6 +5,7 @@
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
+- `qmd search` now builds snippets from the whole document. Bodies are capped at 262,144 characters, so a match past the cap showed line 1 instead of the matching section.
 
 ## [2.9.0] - 2026-11-17
 
