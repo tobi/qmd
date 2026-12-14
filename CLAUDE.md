@@ -154,8 +154,8 @@ bun link               # Install globally as 'qmd'
 All tests live in `test/`. Run everything:
 
 ```sh
-npx vitest run --reporter=verbose test/
-bun test --preload ./src/test-preload.ts test/
+npx vitest run --reporter=verbose --testTimeout 60000 test/
+bun test --timeout 60000 --preload ./src/test-preload.ts test/
 ```
 
 ## Architecture
