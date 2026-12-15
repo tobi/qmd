@@ -65,6 +65,7 @@
 
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { join } from "node:path";
 import { isBusyError, openDatabase, type Database } from "../db.js";
 
 /**
@@ -191,12 +192,24 @@ export function looksLikeQmdMcpCommand(cmdline: string): boolean {
   const s = cmdline.trim();
   if (!s) return false;
   // Match bare `qmd`, `qmd.ts`/`qmd.js`, or a path ending in /qmd(.ts|.js)
-  return /(?:^|[\s/\\])qmd(?:\.(?:ts|js))?(?:[\s]|$)/i.test(s);
+  return /(?:^|[\s/\\"])qmd(?:\.(?:ts|js))?(?:[\s"]|$)/i.test(s);
 }
 
-/** Read process cmdline (Linux /proc preferred; ps fallback for macOS). */
+/** Read process cmdline, failing closed when the OS denies access. */
 export function readProcessCmdline(pid: number): string | null {
-  if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+
+  if (process.platform === "win32") {
+    try {
+      const powershell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+      const command = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); (Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId = ${pid}' -ErrorAction Stop).CommandLine`;
+      return execFileSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command], {
+        encoding: "utf-8", timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
+      }).trim() || null;
+    } catch {
+      return null;
+    }
+  }
 
   const procPath = `/proc/${pid}/cmdline`;
   if (existsSync(procPath)) {
