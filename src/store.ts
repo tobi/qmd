@@ -61,6 +61,7 @@ import { createHash } from "crypto";
 import { readFileSync, realpathSync, statSync, mkdirSync } from "node:fs";
 // Note: node:path resolve is not imported — we export our own cross-platform resolve()
 import fastGlob from "fast-glob";
+import { windowsCloudGlobFs } from "./windows-glob.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { qmdHomedir } from "./paths.js";
 import {
@@ -2217,6 +2218,7 @@ async function reindexCollectionIn(
     cwd: collectionPath,
     onlyFiles: true,
     followSymbolicLinks: false,
+    fs: process.platform === "win32" ? windowsCloudGlobFs() : undefined,
     dot: false,
     ignore: allIgnore,
   });
