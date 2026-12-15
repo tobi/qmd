@@ -3,7 +3,7 @@
  */
 
 import { describe, test, expect } from "vitest";
-import { looksLikeQmdMcpCommand, isQmdMcpPid, mcpDaemonLockStatePath, mcpDaemonStateFiles } from "../src/cli/mcp-pid.ts";
+import { looksLikeQmdMcpCommand, isQmdMcpPid, mcpDaemonLockStatePath, mcpDaemonStateFiles, readProcessCmdline } from "../src/cli/mcp-pid.ts";
 
 describe("looksLikeQmdMcpCommand", () => {
   test("matches bare qmd and common CLI script paths", () => {
@@ -12,6 +12,7 @@ describe("looksLikeQmdMcpCommand", () => {
     expect(looksLikeQmdMcpCommand("node /home/me/qmd/src/cli/qmd.ts mcp --http")).toBe(true);
     expect(looksLikeQmdMcpCommand("node /home/me/qmd/dist/cli/qmd.js mcp --http")).toBe(true);
     expect(looksLikeQmdMcpCommand("tsx src/cli/qmd.ts mcp --http --daemon")).toBe(true);
+    expect(looksLikeQmdMcpCommand('node "C:\\Program Files\\qmd\\dist\\cli\\qmd.js" mcp --http')).toBe(true);
   });
 
   test("rejects empty / whitespace and unrelated processes", () => {
@@ -28,6 +29,12 @@ describe("looksLikeQmdMcpCommand", () => {
     expect(looksLikeQmdMcpCommand("myqmdtool serve")).toBe(false);
     expect(looksLikeQmdMcpCommand("qmdfoo")).toBe(false);
   });
+});
+
+test.skipIf(process.platform !== "win32")("reads the command line of the current Windows process", () => {
+  const cmdline = readProcessCmdline(process.pid);
+  expect(cmdline).toBeTruthy();
+  expect(cmdline!.toLowerCase()).toContain(process.execPath.split(/[\\/]/).pop()!.toLowerCase());
 });
 
 describe("mcpDaemonStateFiles", () => {
