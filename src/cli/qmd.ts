@@ -1472,7 +1472,8 @@ function multiGet(pattern: string, maxLines?: number, maxBytes: number = DEFAULT
         console.error(resolved.error);
       }
     }
-    if (isSingleDocid && files.length === 0) {
+    if (files.length === 0) {
+      if (names.length === 0) console.error(`No files matched pattern: ${pattern}`);
       closeDb();
       process.exit(1);
     }
