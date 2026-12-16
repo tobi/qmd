@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Make `qmd multi-get` exit with an error when none of the explicitly listed documents can be resolved.
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
 
 ## [2.9.0] - 2026-11-17
