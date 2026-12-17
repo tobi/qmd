@@ -31,6 +31,7 @@ function runCli(
   const cliArgs = isBunRuntime ? [qmdScript, ...args] : [tsxCli, qmdScript, ...args];
   return new Promise((resolve) => {
     const proc = spawn(process.execPath, cliArgs, {
+      cwd: env.PWD,
       env: { ...process.env, ...env },
       stdio: ["ignore", "pipe", "pipe"],
     });
