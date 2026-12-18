@@ -104,6 +104,18 @@ export const DEFAULT_RERANK_MODEL = DEFAULT_RERANK_MODEL_URI;
 export const DEFAULT_QUERY_MODEL = DEFAULT_GENERATE_MODEL_URI;
 export const DEFAULT_GLOB = "**/*.md";
 
+const defaultDirectoryGlobs = ["node_modules", "vendor", "dist", "build"].map(name => `**/${name}/**`);
+const defaultDirectoryExceptions = new Set(defaultDirectoryGlobs.map(pattern => `!${pattern}`));
+
+/** A collection can opt back into a visible default directory without enabling hidden paths. */
+export function collectionIgnoreGlobs(rules: string[] = []): string[] {
+  return [
+    "**/.git/**", "**/.cache/**",
+    ...defaultDirectoryGlobs.filter(pattern => !rules.includes(`!${pattern}`)),
+    ...rules.filter(rule => !defaultDirectoryExceptions.has(rule)),
+  ];
+}
+
 /**
  * Split a collection glob mask into fast-glob patterns.
  *
@@ -2202,12 +2214,6 @@ async function reindexCollectionIn(
 ): Promise<ReindexResult> {
   const db = store.db;
   const now = new Date().toISOString();
-  const excludeDirs = ["node_modules", ".git", ".cache", "vendor", "dist", "build"];
-
-  const allIgnore = [
-    ...excludeDirs.map(d => `**/${d}/**`),
-    ...(options?.ignorePatterns || []),
-  ];
 
   // A missing root (unmounted drive, offline share, deleted folder) globs to
   // an empty list, which the deactivation pass below would read as "every
@@ -2233,7 +2239,7 @@ async function reindexCollectionIn(
     onlyFiles: true,
     followSymbolicLinks: false,
     dot: false,
-    ignore: allIgnore,
+    ignore: collectionIgnoreGlobs(options?.ignorePatterns),
   });
   // Filter hidden files/folders
   const files = allFiles.filter(file => {
@@ -6228,7 +6234,7 @@ function getIgnoredLookupMatch(db: Database, query: string): DocumentExcludedByI
 
     for (const candidate of candidates) {
       for (const rule of coll.ignore) {
-        if (matchesIgnoreRule(candidate, rule)) {
+        if (!defaultDirectoryExceptions.has(rule) && matchesIgnoreRule(candidate, rule)) {
           return {
             error: "excluded_by_ignore",
             query,

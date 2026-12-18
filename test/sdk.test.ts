@@ -182,6 +182,33 @@ describe("collection management", () => {
     expect(collections.find(c => c.name === "notes")).toBeDefined();
   });
 
+  test("a collection can index build notes while keeping other directory exclusions", async () => {
+    const root = await mkdtemp(join(testDir, "build-notes-"));
+    for (const name of ["topics/build", "topics/build/drafts", "dist", ".private"]) {
+      await mkdir(join(root, name), { recursive: true });
+      await writeFile(join(root, name, "note.md"), "# Calibration\n");
+    }
+    const dbPath = freshDbPath();
+    const configured = await createStore({ dbPath, config: { collections: {
+      notes: { path: root, pattern: "**/*.md", ignore: ["!**/build/**", "**/drafts/**"] },
+      ordinary: { path: root, pattern: "**/*.md" },
+    } } });
+    await configured.close();
+
+    // Reopen with only the database: the collection's persisted rules govern a later update.
+    const reopened = await createStore({ dbPath });
+    try {
+      expect((await reopened.update()).indexed).toBe(1);
+      expect(await reopened.get("qmd://notes/topics/build/note.md")).toHaveProperty("title", "Calibration");
+      expect(await reopened.get("qmd://notes/topics/build/drafts/note.md")).toMatchObject({ error: "excluded_by_ignore" });
+      expect(await reopened.get("qmd://notes/dist/note.md")).toHaveProperty("error");
+      expect(await reopened.get("qmd://ordinary/topics/build/note.md")).toHaveProperty("error");
+      expect(await reopened.get("qmd://notes/unrelated.md")).toMatchObject({ error: "not_found" });
+    } finally {
+      await reopened.close();
+    }
+  });
+
   test("removeCollection removes existing collection", async () => {
     await store.addCollection("docs", { path: docsDir, pattern: "**/*.md" });
     const removed = await store.removeCollection("docs");
