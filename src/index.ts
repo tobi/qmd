@@ -318,6 +318,8 @@ export interface ExpandQueryOptions {
 export interface StoreOptions {
   /** Path to the SQLite database file */
   dbPath: string;
+  /** Directory for downloaded local models. Defaults to QMD's model cache. */
+  modelCacheDir?: string;
   /** Path to a YAML config file owned by this store (mutually exclusive with `config`) */
   configPath?: string;
   /** Inline collection config owned by this store (mutually exclusive with `configPath`) */
@@ -695,6 +697,7 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
   // Create a per-store LlamaCpp instance — lazy-loads models on first use,
   // auto-unloads after 5 min inactivity to free VRAM.
   const llm = new LlamaCpp({
+    modelCacheDir: options.modelCacheDir,
     embedModel: configuredConfig?.models?.embed,
     embedOptions: configuredConfig?.models?.embedOptions,
     generateModel: configuredConfig?.models?.generate,

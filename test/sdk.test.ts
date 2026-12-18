@@ -22,7 +22,7 @@ import {
   type VectorSearchOptions,
   type ExpandQueryOptions,
 } from "../src/index.js";
-import { setDefaultLlamaCpp } from "../src/llm.js";
+import { DEFAULT_MODEL_CACHE_DIR, setDefaultLlamaCpp } from "../src/llm.js";
 import { VEC_COLLECTION_IDS_TABLE, VEC_ROWS_TABLE } from "../src/vec-layout.js";
 
 // =============================================================================
@@ -67,6 +67,23 @@ function freshDbPath(): string {
 // =============================================================================
 
 describe("createStore", () => {
+  test("scopes the model cache directory to the store that requested it", async () => {
+    const modelCacheDir = join(testDir, "models");
+    const custom = await createStore({ dbPath: freshDbPath(), modelCacheDir });
+    try {
+      const standard = await createStore({ dbPath: freshDbPath() });
+      try {
+        expect(custom.internal.llm).toHaveProperty("modelCacheDir", modelCacheDir);
+        expect(standard.internal.llm).toHaveProperty("modelCacheDir", DEFAULT_MODEL_CACHE_DIR);
+        expect(existsSync(modelCacheDir)).toBe(false);
+      } finally {
+        await standard.close();
+      }
+    } finally {
+      await custom.close();
+    }
+  });
+
   test("creates store with inline config", async () => {
     const store = await createStore({
       dbPath: freshDbPath(),
