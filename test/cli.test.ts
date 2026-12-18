@@ -957,6 +957,46 @@ describe("CLI Status Command", () => {
   });
 });
 
+describe("CLI status embedding coverage", () => {
+  test("distinguishes partial embeddings from complete and unstarted files", async () => {
+    const env = await createIsolatedTestEnv("embedding coverage");
+    const model = "hf:test/status-embed.gguf";
+    const store = createStore(env.dbPath);
+    try {
+      const now = new Date().toISOString();
+      for (const hash of ["complete", "partial", "untouched", "legacy", "other-model"]) {
+        insertContent(store.db, hash, `# ${hash}`, now);
+        insertDocument(store.db, "fixtures", `${hash}.md`, hash, hash, now, now);
+      }
+      insertDocument(store.db, "fixtures", "complete copy.md", "Copy", "complete", now, now);
+
+      store.ensureVecTable(3);
+      const vector = new Float32Array([1, 2, 3]);
+      store.insertEmbedding("complete", 0, 0, vector, model, now, 2);
+      store.insertEmbedding("complete", 1, 10, vector, model, now, 2);
+      store.insertEmbedding("partial", 0, 0, vector, model, now, 3);
+      store.insertEmbedding("partial", 1, 10, vector, model, now, 3, "stale-fingerprint");
+      store.insertEmbedding("partial", 2, 20, vector, "hf:test/old-embed.gguf", now, 3);
+      store.insertEmbedding("legacy", 0, 0, vector, model, now, 1, "");
+      store.insertEmbedding("other-model", 0, 0, vector, "hf:test/old-embed.gguf", now);
+      store.insertEmbedding("orphan", 0, 0, vector, model, now, 2);
+    } finally {
+      store.close();
+    }
+
+    const { stdout, exitCode } = await runQmd(["status"], {
+      ...env,
+      env: { QMD_EMBED_MODEL: model },
+    });
+    expect(exitCode).toBe(0);
+    expect(stdout).toMatch(/Partial:\s+1 file partially embedded.*restart.*qmd embed/);
+    expect(stdout).toMatch(/Embedded:\s+2 files fully embedded/);
+    expect(stdout).toMatch(/Pending:\s+3 files not started/);
+    expect(stdout).toMatch(/Vectors:\s+8 embedding chunks/);
+    expect(stdout).toMatch(/Orphaned:\s+1 embedding chunks/);
+  });
+});
+
 describe("CLI Search Command", () => {
   beforeEach(async () => {
     // Ensure we have indexed files
