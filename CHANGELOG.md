@@ -6,6 +6,7 @@
 
 - Open an already-initialized store without taking the write lock, so read-only commands (`status`, `search`, `get`, `query`) and MCP startup no longer wait out `busy_timeout` and fail while `qmd update` or `qmd embed` is writing (#1133).
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
+- Check for orphaned vector rows by content hash, so `qmd update` and `qmd cleanup` do not walk a whole collection once per vector row. Under SQLite 3.54 that walk could hold the write lock for hours on a large collection.
 
 ## [2.9.0] - 2026-11-17
 
