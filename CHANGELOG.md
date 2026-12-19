@@ -6,6 +6,7 @@
 
 - Open an already-initialized store without taking the write lock, so read-only commands (`status`, `search`, `get`, `query`) and MCP startup no longer wait out `busy_timeout` and fail while `qmd update` or `qmd embed` is writing (#1133).
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
+- Update node-llama-cpp to 3.22.4, which prepends the BOS token for UGM-vocabulary embedding models (withcatai/node-llama-cpp#689). CLS-pooled XLM-RoBERTa models such as BGE-M3 were embedding the first text token instead of `<s>`, so their vectors drifted from the reference (cosine 0.54 on long inputs). EmbeddingGemma and Qwen3-Embedding vectors are unchanged. If you use an affected model, run `qmd embed --force`.
 
 ## [2.9.0] - 2026-11-17
 
