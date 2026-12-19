@@ -193,6 +193,11 @@ export class JevReranker {
     this.modelName = `${prefix}:${createHash("sha256").update(identity).digest("hex")}`;
   }
 
+  /** True when a score depends on the other candidates in the call (batch, choice). */
+  get scoresCandidateSet(): boolean {
+    return this.style !== "pair";
+  }
+
   private buildPairPayload(query: string, doc: { text: string; title?: string }): unknown {
     const state = doc.title
       ? { query, document_title: doc.title, document: doc.text }

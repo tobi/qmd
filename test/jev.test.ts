@@ -366,3 +366,12 @@ test("external http[s] decision endpoints default to keyless batch noul and supp
   expect(() => new JevReranker(`${base}#m`, { style: "invalid" as never })).toThrow("Invalid TypeSafe rerank options");
   expect(() => new JevReranker(`${base}#m`, { api: "invalid" as never })).toThrow("Invalid TypeSafe rerank options");
 });
+
+test("batch and choice rerankers report that scores depend on the candidate set (#1171)", () => {
+  expect(new JevReranker("typesafe:jev-test").scoresCandidateSet).toBe(false);
+  expect(new JevReranker("http://127.0.0.1:9/v1#model").scoresCandidateSet).toBe(true);
+  expect(new JevReranker("http://127.0.0.1:9/v1#model", { style: "pair" }).scoresCandidateSet).toBe(false);
+  expect(new JevReranker("typesafe:jev-test", { style: "choice" }).scoresCandidateSet).toBe(true);
+  expect(new LlamaCpp({ rerankModel: "http://127.0.0.1:9/v1#model" }).rerankScoresCandidateSet).toBe(true);
+  expect(new LlamaCpp({ rerankModel: DEFAULT_RERANK_MODEL_URI }).rerankScoresCandidateSet).toBe(false);
+});

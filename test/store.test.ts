@@ -1347,6 +1347,73 @@ describe("Caching", () => {
       await cleanupTestDb(store);
     }
   });
+
+  // Choice-style scorer: each score depends on the whole ordered list.
+  const makeSetScorer = () => {
+    const spy = vi.fn(async (_query: string, scoredDocs: { file: string; text: string }[]) => {
+      const n = scoredDocs.length;
+      const total = (n * (n + 1)) / 2;
+      return {
+        results: scoredDocs.map((doc, index) => ({ file: doc.file, score: (n - index) / total, index })),
+        model: "remote-decision:test",
+      };
+    });
+    return { spy, llm: { rerank: spy, rerankModelName: "remote-decision:test", rerankScoresCandidateSet: true } };
+  };
+
+  test("candidate-set rerank gives the same order on a partially warm cache (#1171)", async () => {
+    const query = "candidate set cache";
+    const docs = [
+      { file: "a.md", text: "chunk a" },
+      { file: "b.md", text: "chunk b" },
+      { file: "c.md", text: "chunk c" },
+    ];
+
+    const cold = await createTestStore();
+    const warm = await createTestStore();
+    try {
+      cold.llm = makeSetScorer().llm as any;
+      const coldResults = await cold.rerank(query, docs);
+
+      const scorer = makeSetScorer();
+      warm.llm = scorer.llm as any;
+      await warm.rerank(query, docs.slice(0, 2));
+      const warmResults = await warm.rerank(query, docs);
+
+      expect(warmResults).toEqual(coldResults);
+      expect(scorer.spy).toHaveBeenCalledTimes(2);
+      expect(scorer.spy.mock.calls[1]![1].map(doc => doc.text)).toEqual(["chunk a", "chunk b", "chunk c"]);
+
+      expect(await warm.rerank(query, docs)).toEqual(coldResults);
+      expect(scorer.spy).toHaveBeenCalledTimes(2);
+    } finally {
+      await cleanupTestDb(cold);
+      await cleanupTestDb(warm);
+    }
+  });
+
+  test("candidate-set rerank scores duplicate chunk text as separate candidates (#1171)", async () => {
+    const store = await createTestStore();
+    const scorer = makeSetScorer();
+    store.llm = scorer.llm as any;
+    const docs = [
+      { file: "a1.md", text: "same chunk" },
+      { file: "a2.md", text: "same chunk" },
+      { file: "b.md", text: "other chunk" },
+    ];
+
+    try {
+      const results = await store.rerank("duplicate candidates", docs);
+      expect(scorer.spy.mock.calls[0]![1].map(doc => doc.file)).toEqual(["a1.md", "a2.md", "b.md"]);
+      expect(results).toEqual([
+        { file: "a1.md", score: 3 / 6 },
+        { file: "a2.md", score: 2 / 6 },
+        { file: "b.md", score: 1 / 6 },
+      ]);
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
 });
 
 describe("Query expansion cache (#818)", () => {

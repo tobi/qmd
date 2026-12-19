@@ -1146,6 +1146,11 @@ export class LlamaCpp implements LLM {
     return this.jevReranker?.modelName ?? this.rerankModelUri;
   }
 
+  /** True when the configured reranker scores the candidate list as a whole. */
+  get rerankScoresCandidateSet(): boolean {
+    return this.jevReranker?.scoresCandidateSet ?? false;
+  }
+
   /**
    * Reset the inactivity timer. Called after each model operation.
    *
