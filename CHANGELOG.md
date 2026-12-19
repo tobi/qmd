@@ -6,6 +6,9 @@
 
 - Open an already-initialized store without taking the write lock, so read-only commands (`status`, `search`, `get`, `query`) and MCP startup no longer wait out `busy_timeout` and fail while `qmd update` or `qmd embed` is writing (#1133).
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
+- Filling in default model URIs now updates only the `models` block of the
+  parsed config, so comments and quoting in a committed `.qmd/index.yml`
+  survive (#899).
 
 ## [2.9.0] - 2026-11-17
 
