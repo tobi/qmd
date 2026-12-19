@@ -5111,15 +5111,10 @@ if (isMain) {
       await resolveLocalConfigTrust();
       const refresh = cli.values.refresh === undefined ? false : Boolean(cli.values.refresh);
       const activeModels = resolveModelsForRuntime();
-      const models = [
-        activeModels.embed,
-        activeModels.generate,
-        activeModels.rerank,
-      ];
       if (isRemoteEmbedModel(activeModels.embed)) console.log("Embedding: configured remote; no local download (not probed)");
       if (isJevModel(activeModels.rerank)) console.log(activeModels.rerank.startsWith("typesafe:") ? "Reranking: configured remote TypeSafe; no local download (not probed)" : "Reranking: configured remote decision model; no local download (not probed)");
       console.log(`${c.bold}Pulling models${c.reset}`);
-      const results = await pullModels(models, {
+      const results = await pullModels(activeModels, {
         refresh,
         cacheDir: DEFAULT_MODEL_CACHE_DIR,
         cli: Boolean(cli.values.progress),

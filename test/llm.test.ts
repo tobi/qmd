@@ -201,7 +201,7 @@ describe("model download progress (#776)", () => {
       getLlama: vi.fn(),
     });
     try {
-      await pullModels(["local-model.gguf"], { cacheDir });
+      await pullModels({ generate: "local-model.gguf" }, { cacheDir });
       expect(resolveModelFile).toHaveBeenCalledWith(
         "local-model.gguf",
         { directory: cacheDir, cli: false },
@@ -222,7 +222,7 @@ describe("model download progress (#776)", () => {
       getLlama: vi.fn(),
     });
     try {
-      await pullModels(["local-model.gguf"], { cacheDir, cli: true });
+      await pullModels({ generate: "local-model.gguf" }, { cacheDir, cli: true });
       expect(resolveModelFile).toHaveBeenCalledWith(
         "local-model.gguf",
         { directory: cacheDir, cli: true },
@@ -254,6 +254,35 @@ describe("model download progress (#776)", () => {
       rmSync(cacheDir, { recursive: true, force: true });
     }
   });
+});
+
+test("pullModels downloads an HTTPS generation model and skips remote inference endpoints", async () => {
+  const cacheDir = mkdtempSync(join(tmpdir(), "qmd-pull-generation-"));
+  const generate = "https://models.example.com/query-expansion.gguf";
+  const path = join(cacheDir, "query-expansion.gguf");
+  const header = Buffer.alloc(16);
+  header.write("GGUF", 0, "ascii");
+  writeFileSync(path, header);
+
+  const resolveModelFile = vi.fn(async () => path);
+  setNodeLlamaCppModuleForTest({
+    LlamaLogLevel: { error: "error" },
+    resolveModelFile,
+    LlamaChatSession: vi.fn() as any,
+    getLlama: vi.fn(),
+  });
+  try {
+    expect(await pullModels({
+      embed: "https://inference.example.com/v1#embedding",
+      generate,
+      rerank: "https://inference.example.com/v1/decisions#reranker",
+    }, { cacheDir })).toEqual([{ model: generate, path, sizeBytes: header.length, refreshed: false }]);
+    expect(resolveModelFile).toHaveBeenCalledTimes(1);
+    expect(resolveModelFile).toHaveBeenCalledWith(generate, { directory: cacheDir, cli: false });
+  } finally {
+    setNodeLlamaCppModuleForTest(null);
+    rmSync(cacheDir, { recursive: true, force: true });
+  }
 });
 
 describe("model name resolution", () => {

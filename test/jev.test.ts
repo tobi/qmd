@@ -253,7 +253,7 @@ test("rerank options re-arm trust without changing absent/default digests; inval
 test("explicit remote selection skips pull/model discovery without weakening the local CI guard", async () => {
   const native = forbidNative(); const f = await fixture();
   const cacheDir = join(f.root, "models");
-  expect(await pullModels(["typesafe:jev-test"], { cacheDir })).toEqual([]);
+  expect(await pullModels({ rerank: "typesafe:jev-test" }, { cacheDir })).toEqual([]);
   const previous = process.env.CI; process.env.CI = "true";
   const local = new LlamaCpp({ rerankModel: DEFAULT_RERANK_MODEL_URI });
   try {
