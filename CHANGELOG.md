@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `--low-vram` (or `QMD_LOW_VRAM=1`) loads one heavy model at a time: the generate and rerank models are disposed after each use while the embed model stays resident, and a VRAM failure loading a model or creating its context retries after evicting the others. A long-lived process keeps about 1.2 GB resident between queries instead of 4.8 GB and peaks at 3.8 GB instead of 5.4 GB on a free GPU. #662 (thanks @brettdavies)
+
 ### Fixed
 
 - Open an already-initialized store without taking the write lock, so read-only commands (`status`, `search`, `get`, `query`) and MCP startup no longer wait out `busy_timeout` and fail while `qmd update` or `qmd embed` is writing (#1133).
