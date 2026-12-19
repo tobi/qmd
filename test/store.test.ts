@@ -2747,6 +2747,19 @@ describe("Snippet Extraction", () => {
     expect(result.snippet).toContain("..."); // Content was truncated
   });
 
+  test("extractSnippet keeps whole characters before the ellipsis", () => {
+    const body = "match🚀 and more";
+    expect(extractSnippet(body, "match", 9).snippet.split("\n")[1]).toBe("match...");
+    expect(extractSnippet(body, "match", 10).snippet.split("\n")[1]).toBe("match🚀...");
+  });
+
+  test("extractSnippet drops split characters at both context window edges", () => {
+    const context = "x".repeat(99);
+    const body = `🚀${context}match${context}🚀`;
+    const { snippet } = extractSnippet(body, "match", 300, body.indexOf("match"), "match".length);
+    expect(snippet.split("\n")[1]).toBe(`${context}match${context}`);
+  });
+
   test("extractSnippet uses chunkPos hint", () => {
     const body = "First section...\n".repeat(50) + "Target keyword here\n" + "More content...".repeat(50);
     const chunkPos = body.indexOf("Target keyword");
