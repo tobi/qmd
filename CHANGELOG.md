@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Allow a custom query expansion token budget with `QMD_EXPAND_MAX_TOKENS`, preserving the default of 600.
+
 ### Fixed
 
 - Open an already-initialized store without taking the write lock, so read-only commands (`status`, `search`, `get`, `query`) and MCP startup no longer wait out `busy_timeout` and fail while `qmd update` or `qmd embed` is writing (#1133).
