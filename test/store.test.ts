@@ -1349,11 +1349,109 @@ describe("Caching", () => {
   });
 });
 
+describe("Query expansion cache model identity (#970)", () => {
+  const makeGenerateMock = (modelName: string, text: string) => {
+    const expandSpy = vi.fn(async (_query: string) => [{ type: "lex", text }]);
+    return { spy: expandSpy, llm: { expandQuery: expandSpy, generateModelName: modelName } };
+  };
+
+  test("expansion cache key follows the global singleton's generate model", async () => {
+    const store = await createTestStore();
+    const query = "expansion singleton swap";
+    const modelA = "hf:example/generate-a/a.gguf";
+    const modelB = "hf:example/generate-b/b.gguf";
+    const mockA = makeGenerateMock(modelA, "from-a");
+    const mockB = makeGenerateMock(modelB, "from-b");
+    // A on the first lookup only: expandQuery must generate with the instance
+    // it keyed the cache by, not look the singleton up a second time.
+    const llmSpy = vi.spyOn(llmModule, "getDefaultLlamaCpp").mockReturnValueOnce(mockA.llm as any).mockReturnValue(mockB.llm as any);
+    try {
+      expect(await store.expandQuery(query)).toEqual([{ type: "lex", query: "from-a" }]);
+      expect(mockA.spy).toHaveBeenCalledTimes(1);
+      expect(store.getCachedResult(getCacheKey("expandQuery", { query, model: modelA }))).not.toBeNull();
+      expect(store.getCachedResult(getCacheKey("expandQuery", { query, model: DEFAULT_QUERY_MODEL }))).toBeNull();
+
+      expect(await store.expandQuery(query)).toEqual([{ type: "lex", query: "from-b" }]);
+      expect(mockB.spy).toHaveBeenCalledTimes(1);
+
+      expect(await store.expandQuery(query)).toEqual([{ type: "lex", query: "from-b" }]);
+      expect(mockB.spy).toHaveBeenCalledTimes(1);
+      expect(mockA.spy).toHaveBeenCalledTimes(1);
+    } finally {
+      llmSpy.mockRestore();
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("store.llm takes precedence over the global singleton for expansion", async () => {
+    const store = await createTestStore();
+    const query = "expansion store llm";
+    const mockStore = makeGenerateMock("hf:example/generate-store/s.gguf", "from-store");
+    const mockGlobal = makeGenerateMock("hf:example/generate-global/g.gguf", "from-global");
+    const llmSpy = vi.spyOn(llmModule, "getDefaultLlamaCpp").mockReturnValue(mockGlobal.llm as any);
+    store.llm = mockStore.llm as any;
+    try {
+      expect(await store.expandQuery(query)).toEqual([{ type: "lex", query: "from-store" }]);
+      expect(mockStore.spy).toHaveBeenCalledTimes(1);
+      expect(mockGlobal.spy).not.toHaveBeenCalled();
+      expect(store.getCachedResult(getCacheKey("expandQuery", { query, model: "hf:example/generate-store/s.gguf" }))).not.toBeNull();
+      expect(store.getCachedResult(getCacheKey("expandQuery", { query, model: "hf:example/generate-global/g.gguf" }))).toBeNull();
+    } finally {
+      llmSpy.mockRestore();
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("an explicit model argument stays the expansion cache namespace", async () => {
+    const store = await createTestStore();
+    const query = "expansion explicit model";
+    const mockA = makeGenerateMock("hf:example/generate-a/a.gguf", "from-a");
+    const llmSpy = vi.spyOn(llmModule, "getDefaultLlamaCpp").mockReturnValue(mockA.llm as any);
+    try {
+      expect(await store.expandQuery(query, "explicit-namespace")).toEqual([{ type: "lex", query: "from-a" }]);
+      expect(store.getCachedResult(getCacheKey("expandQuery", { query, model: "explicit-namespace" }))).not.toBeNull();
+      expect(store.getCachedResult(getCacheKey("expandQuery", { query, model: "hf:example/generate-a/a.gguf" }))).toBeNull();
+    } finally {
+      llmSpy.mockRestore();
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("invalidateExpansionCache deletes only the active generate model's entry", async () => {
+    const store = await createTestStore();
+    const query = "expansion invalidate";
+    const modelA = "hf:example/generate-a/a.gguf";
+    const modelB = "hf:example/generate-b/b.gguf";
+    const keyA = getCacheKey("expandQuery", { query, model: modelA });
+    const keyB = getCacheKey("expandQuery", { query, model: modelB });
+    const keyDefault = getCacheKey("expandQuery", { query, model: DEFAULT_QUERY_MODEL });
+    const llmSpy = vi.spyOn(llmModule, "getDefaultLlamaCpp").mockReturnValue(makeGenerateMock(modelA, "a").llm as any);
+    try {
+      for (const key of [keyA, keyB, keyDefault]) store.setCachedResult(key, JSON.stringify([{ type: "lex", query: "seed" }]));
+      store.invalidateExpansionCache(query);
+      expect(store.getCachedResult(keyA)).toBeNull();
+      expect(store.getCachedResult(keyB)).not.toBeNull();
+      expect(store.getCachedResult(keyDefault)).not.toBeNull();
+
+      // A store-owned LLM (model B) wins over the global singleton (model A).
+      store.setCachedResult(keyA, JSON.stringify([{ type: "lex", query: "seed" }]));
+      store.llm = makeGenerateMock(modelB, "b").llm as any;
+      store.invalidateExpansionCache(query);
+      expect(store.getCachedResult(keyB)).toBeNull();
+      expect(store.getCachedResult(keyA)).not.toBeNull();
+      expect(store.getCachedResult(keyDefault)).not.toBeNull();
+    } finally {
+      llmSpy.mockRestore();
+      await cleanupTestDb(store);
+    }
+  });
+});
+
 describe("Query expansion cache (#818)", () => {
   test("expandQuery serves cached expansions without invoking the LLM", async () => {
     const store = await createTestStore();
     try {
-      const model = store.llm?.generateModelName ?? DEFAULT_QUERY_MODEL;
+      const model = (store.llm ?? llmModule.getDefaultLlamaCpp()).generateModelName;
       const seeded = [{ type: "lex", query: "seeded-term" }];
       store.setCachedResult(getCacheKey("expandQuery", { query: "cached question", model }), JSON.stringify(seeded));
 
@@ -1375,7 +1473,7 @@ describe("Query expansion cache (#818)", () => {
         title: "Alpha Bravo",
         body: "# Alpha\n\nalpha bravo charlie content.",
       });
-      const model = store.llm?.generateModelName ?? DEFAULT_QUERY_MODEL;
+      const model = (store.llm ?? llmModule.getDefaultLlamaCpp()).generateModelName;
       const cacheKey = getCacheKey("expandQuery", { query: "alpha bravo", model });
       store.setCachedResult(cacheKey, JSON.stringify([{ type: "lex", query: "zzzqqq wwwuuu" }]));
 
@@ -1399,7 +1497,7 @@ describe("Query expansion cache (#818)", () => {
         title: "Alpha Bravo",
         body: "# Alpha\n\nalpha bravo charlie content.",
       });
-      const model = store.llm?.generateModelName ?? DEFAULT_QUERY_MODEL;
+      const model = (store.llm ?? llmModule.getDefaultLlamaCpp()).generateModelName;
       const cacheKey = getCacheKey("expandQuery", { query: "alpha bravo", model });
       store.setCachedResult(cacheKey, JSON.stringify([{ type: "lex", query: "charlie" }]));
 
