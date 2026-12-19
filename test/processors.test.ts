@@ -95,6 +95,21 @@ test("SDK source replacement, coverage, metadata, FTS, callback fingerprints and
   } finally { await store.close(); f.cleanup(); }
 });
 
+test("an updated processor output keeps CJK-normalized FTS rows", async () => {
+  const f = fixture();
+  writeFileSync(join(f.docs, "data.json"), JSON.stringify([{ id: "a", text: "全文搜索的测试" }]));
+  const store = await createStore({ dbPath: f.dbPath, config: { collections: { docs: { path: f.docs, pattern: "**/*" } } } });
+  const processor: DocumentProcessor = { fingerprint: "v1", process: async input => render(input) };
+  const update = () => store.update({ processors: { docs: processor } });
+  try {
+    expect((await update()).indexed).toBe(1);
+    expect(store.internal.searchFTS("搜索")).toHaveLength(1);
+    writeFileSync(join(f.docs, "data.json"), JSON.stringify([{ id: "a", text: "全文搜索的测试，第二版" }]));
+    expect((await update()).updated).toBe(1);
+    expect(store.internal.searchFTS("搜索")).toHaveLength(1);
+  } finally { await store.close(); f.cleanup(); }
+});
+
 test("ill-formed Unicode keys reject the whole SDK source without advancing accepted coverage", async () => {
   const f = fixture();
   writeFileSync(join(f.docs, "a.json"), JSON.stringify(rows));
