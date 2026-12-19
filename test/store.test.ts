@@ -67,6 +67,7 @@ import {
   renameCollection,
   generateEmbeddings,
   getHybridRrfWeights,
+  blendRrfAndRerankScore,
   _resetProductionModeForTesting,
   hybridQuery,
   structuredSearch,
@@ -2971,6 +2972,78 @@ describe("Reciprocal Rank Fusion", () => {
     expect(semanticWeights).toEqual([2.0, 1.0, 2.0]);
     expect(fixedOrder.findIndex(r => r.file === "original-vector.md"))
       .toBeLessThan(fixedOrder.findIndex(r => r.file === "lex-expansion-only.md"));
+  });
+
+  test("blendRrfAndRerankScore is strictly monotonic and lets high-confidence reranker overturn false-positive rank 1", () => {
+    // Strictly decreasing with rank at fixed rerankScore across 1..40.
+    let prev = Infinity;
+    for (let rank = 1; rank <= 40; rank++) {
+      const { blendedScore } = blendRrfAndRerankScore(rank, 1 / (60 + rank), 1 / 61, 0.7);
+      expect(blendedScore).toBeLessThan(prev);
+      expect(blendedScore).toBeGreaterThanOrEqual(0);
+      expect(blendedScore).toBeLessThanOrEqual(1);
+      prev = blendedScore;
+    }
+
+    // High-confidence rank-2 hit cleanly overtakes weak false-positive rank 1.
+    const weakRank1 = blendRrfAndRerankScore(1, 0.1, 0.1, 0.15).blendedScore;
+    const strongRank2 = blendRrfAndRerankScore(2, 0.08, 0.1, 0.95).blendedScore;
+    expect(strongRank2).toBeGreaterThan(weakRank1);
+
+    // Confident rank 1 stays protected against tiny reranker jitter at rank 2.
+    const confidentRank1 = blendRrfAndRerankScore(1, 0.1, 0.1, 0.88).blendedScore;
+    const slightlyHigherRank2 = blendRrfAndRerankScore(2, 0.07, 0.1, 0.90).blendedScore;
+    expect(confidentRank1).toBeGreaterThan(slightlyHigherRank2);
+  });
+
+  test("score blending is continuous and increasing in each score input", () => {
+    for (const rank of [1, 3, 4, 10, 11, 40]) {
+      for (let step = 0; step < 100; step++) {
+        const low = step / 100;
+        const high = (step + 1) / 100;
+        expect(blendRrfAndRerankScore(rank, high, 1, 0.5).blendedScore)
+          .toBeGreaterThan(blendRrfAndRerankScore(rank, low, 1, 0.5).blendedScore);
+        expect(blendRrfAndRerankScore(rank, 0.5, 1, high).blendedScore)
+          .toBeGreaterThan(blendRrfAndRerankScore(rank, 0.5, 1, low).blendedScore);
+      }
+      const before = blendRrfAndRerankScore(rank - 1e-7, 0.5, 1, 0.5).blendedScore;
+      const after = blendRrfAndRerankScore(rank + 1e-7, 0.5, 1, 0.5).blendedScore;
+      expect(Math.abs(before - after)).toBeLessThan(1e-7);
+    }
+    expect(blendRrfAndRerankScore(1, 0, 0, 0).blendedScore).toBe(0.25);
+    expect(blendRrfAndRerankScore(1, 1, 1, 1).blendedScore).toBe(1);
+  });
+
+  test.each(["hybrid", "structured"])("%s search applies monotonic blending and preserves skipRerank", async mode => {
+    const store = await createTestStore();
+    try {
+      const now = new Date().toISOString();
+      for (const name of ["first", "second"]) {
+        insertContent(store.db, name, `ranking evidence ${name}`, now);
+        insertDocument(store.db, "docs", `${name}.md`, name, name, now, now);
+      }
+      store.expandQuery = vi.fn(async () => []);
+      let promotedFile = "";
+      store.rerank = vi.fn(async (_query: string, docs: { file: string; text: string }[]) => {
+        expect(docs).toHaveLength(2);
+        promotedFile = docs[1]!.file;
+        return docs.map((doc, i) => ({ file: doc.file, score: i === 0 ? 0.15 : 0.95 }));
+      });
+      const run = (skipRerank: boolean) => mode === "hybrid"
+        ? hybridQuery(store, "ranking", { explain: true, skipRerank, limit: 2 })
+        : structuredSearch(store, [{ type: "lex", query: "ranking" }], { explain: true, skipRerank, limit: 2 });
+      const results = await run(false);
+      expect(results).toHaveLength(2);
+      expect(results[0]!.file).toBe(promotedFile);
+      expect(results[0]!.explain!.rrf.rank).toBe(2);
+      expect(results.every(result => result.explain!.rrf.weight === 0.25)).toBe(true);
+      const skipped = await run(true);
+      expect(store.rerank).toHaveBeenCalledTimes(1);
+      expect(skipped.map(result => result.score)).toEqual([1, 0.5]);
+      expect(skipped.every(result => result.explain!.rrf.weight === 1)).toBe(true);
+    } finally {
+      await cleanupTestDb(store);
+    }
   });
 
   test("RRF adds top-rank bonus", () => {

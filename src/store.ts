@@ -3326,8 +3326,8 @@ export type HybridQueryExplain = {
   vectorScores: number[];
   rrf: {
     rank: number;          // Rank after RRF fusion (1-indexed)
-    positionScore: number; // 1 / rank used in position-aware blending
-    weight: number;        // Position-aware RRF weight (0.75 / 0.60 / 0.40)
+    positionScore: number; // Normalized RRF prior used in monotonic blending
+    weight: number;        // RRF blending weight (0.25 when reranking)
     baseScore: number;
     topRankBonus: number;
     totalScore: number;
@@ -6941,6 +6941,31 @@ export function getHybridRrfWeights(rankedListMeta: RankedListMeta[]): number[] 
   return rankedListMeta.map(meta => meta.queryType === "original" ? 2.0 : 1.0);
 }
 
+const RRF_BLEND_WEIGHT = 0.25;
+
+/**
+ * Smooth, strictly monotonic blend of RRF consensus and cross-encoder probability.
+ *
+ * Guarantees:
+ * - Strictly decreasing in RRF rank and strictly increasing in normalized RRF
+ *   score and reranker probability across [0, 1].
+ * - Top RRF hits retain meaningful consensus protection against reranker noise,
+ *   while high-confidence reranker promotions can genuinely overturn a false-
+ *   positive RRF rank-1 candidate.
+ */
+export function blendRrfAndRerankScore(
+  rrfRank: number,
+  rrfScore: number,
+  maxRrfScore: number,
+  rerankScore: number,
+): { rrfPrior: number; rrfWeight: number; blendedScore: number } {
+  const rank = Math.max(1, rrfRank);
+  const rrfScoreNorm = maxRrfScore > 0 ? Math.min(1, Math.max(0, rrfScore / maxRrfScore)) : 1 / rank;
+  const rrfPrior = 0.5 * (1 / Math.sqrt(rank)) + 0.5 * rrfScoreNorm;
+  const blendedScore = RRF_BLEND_WEIGHT * rrfPrior + (1 - RRF_BLEND_WEIGHT) * rerankScore;
+  return { rrfPrior, rrfWeight: RRF_BLEND_WEIGHT, blendedScore };
+}
+
 /**
  * Hybrid search: BM25 + vector + query expansion + RRF + chunked reranking.
  *
@@ -6951,7 +6976,7 @@ export function getHybridRrfWeights(rankedListMeta: RankedListMeta[]): number[] 
  * 4. RRF fusion → slice to candidateLimit
  * 5. chunkDocument() + keyword-best-chunk selection
  * 6. rerank on chunks (NOT full bodies — O(tokens) trap)
- * 7. Position-aware score blending (RRF rank × reranker score)
+ * 7. Blend the retrieval prior with the reranker score
  * 8. Dedup by file, filter by minScore, slice to limit
  */
 export async function hybridQuery(
@@ -7205,20 +7230,19 @@ export async function hybridQuery(
   hooks?.onRerankDone?.(Date.now() - rerankStart);
 
   // Step 7: Blend RRF position score with reranker score
-  // Position-aware weights: top retrieval results get more protection from reranker disagreement
+  // Use a continuous RRF prior so score blending has no rank-tier discontinuities.
   const candidateMap = new Map(candidates.map(c => [c.file, {
     displayPath: c.displayPath, title: c.title, body: c.body,
   }]));
   const rrfRankMap = new Map(candidates.map((c, i) => [c.file, i + 1]));
+  const rrfScoreMap = new Map(candidates.map(c => [c.file, c.score]));
+  const maxRrfScore = candidates[0]?.score ?? 0;
 
   const blended = reranked.map(r => {
     const rrfRank = rrfRankMap.get(r.file) || candidateLimit;
-    let rrfWeight: number;
-    if (rrfRank <= 3) rrfWeight = 0.75;
-    else if (rrfRank <= 10) rrfWeight = 0.60;
-    else rrfWeight = 0.40;
-    const rrfScore = 1 / rrfRank;
-    const blendedScore = rrfWeight * rrfScore + (1 - rrfWeight) * r.score;
+    const { rrfPrior, rrfWeight, blendedScore } = blendRrfAndRerankScore(
+      rrfRank, rrfScoreMap.get(r.file) ?? 0, maxRrfScore, r.score,
+    );
 
     const candidate = candidateMap.get(r.file);
     const chunkInfo = docChunkMap.get(r.file);
@@ -7231,7 +7255,7 @@ export async function hybridQuery(
       vectorScores: trace?.contributions.filter(c => c.source === "vec").map(c => c.backendScore) ?? [],
       rrf: {
         rank: rrfRank,
-        positionScore: rrfScore,
+        positionScore: rrfPrior,
         weight: rrfWeight,
         baseScore: trace?.baseScore ?? 0,
         topRankBonus: trace?.topRankBonus ?? 0,
@@ -7384,7 +7408,7 @@ export interface StructuredSearchOptions {
  * 2. RRF fusion across all result lists
  * 3. Chunk documents + keyword-best-chunk selection
  * 4. Rerank on chunks
- * 5. Position-aware score blending
+ * 5. Monotonic RRF + reranker score blending
  * 6. Dedup, filter, slice
  *
  * This is the recommended endpoint for capable LLMs — they can generate
@@ -7620,15 +7644,14 @@ export async function structuredSearch(
     displayPath: c.displayPath, title: c.title, body: c.body,
   }]));
   const rrfRankMap = new Map(candidates.map((c, i) => [c.file, i + 1]));
+  const rrfScoreMap = new Map(candidates.map(c => [c.file, c.score]));
+  const maxRrfScore = candidates[0]?.score ?? 0;
 
   const blended = reranked.map(r => {
     const rrfRank = rrfRankMap.get(r.file) || candidateLimit;
-    let rrfWeight: number;
-    if (rrfRank <= 3) rrfWeight = 0.75;
-    else if (rrfRank <= 10) rrfWeight = 0.60;
-    else rrfWeight = 0.40;
-    const rrfScore = 1 / rrfRank;
-    const blendedScore = rrfWeight * rrfScore + (1 - rrfWeight) * r.score;
+    const { rrfPrior, rrfWeight, blendedScore } = blendRrfAndRerankScore(
+      rrfRank, rrfScoreMap.get(r.file) ?? 0, maxRrfScore, r.score,
+    );
 
     const candidate = candidateMap.get(r.file);
     const chunkInfo = docChunkMap.get(r.file);
@@ -7641,7 +7664,7 @@ export async function structuredSearch(
       vectorScores: trace?.contributions.filter(c => c.source === "vec").map(c => c.backendScore) ?? [],
       rrf: {
         rank: rrfRank,
-        positionScore: rrfScore,
+        positionScore: rrfPrior,
         weight: rrfWeight,
         baseScore: trace?.baseScore ?? 0,
         topRankBonus: trace?.topRankBonus ?? 0,

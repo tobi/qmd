@@ -539,10 +539,9 @@ The SDK requires explicit `dbPath` — no defaults are assumed. This makes it sa
                                       │
                                       ▼
                           ┌───────────────────────┐
-                          │  Position-Aware Blend │
-                          │  Top 1-3:  75% RRF    │
-                          │  Top 4-10: 60% RRF    │
-                          │  Top 11+:  40% RRF    │
+                          │    Score Blending     │
+                          │   25% retrieval prior │
+                          │   75% reranker score  │
                           └───────────────────────┘
 ```
 
@@ -558,7 +557,7 @@ The SDK requires explicit `dbPath` — no defaults are assumed. This makes it sa
 
 ### Fusion Strategy
 
-The `query` command uses **Reciprocal Rank Fusion (RRF)** with position-aware blending:
+The `query` command uses **Reciprocal Rank Fusion (RRF)** with a continuous blend of retrieval and reranker scores.
 
 1. **Query Expansion**: Original query (×2 for weighting) + 1 LLM variation
 2. **Parallel Retrieval**: Each query searches both FTS and vector indexes
@@ -566,12 +565,9 @@ The `query` command uses **Reciprocal Rank Fusion (RRF)** with position-aware bl
 4. **Top-Rank Bonus**: Documents ranking #1 in any list get +0.05, #2-3 get +0.02
 5. **Top-K Selection**: Take top 30 candidates for reranking
 6. **Re-ranking**: LLM scores each document (yes/no with logprobs confidence)
-7. **Position-Aware Blending**:
-   - RRF rank 1-3: 75% retrieval, 25% reranker (preserves exact matches)
-   - RRF rank 4-10: 60% retrieval, 40% reranker
-   - RRF rank 11+: 40% retrieval, 60% reranker (trust reranker more)
+7. **Score blending** combines 25% retrieval prior and 75% reranker score. The prior averages `1 / sqrt(rank)` and the document's RRF score divided by the top RRF score. Ranks start at 1.
 
-**Why this approach**: Pure RRF can dilute exact matches when expanded queries don't match. The top-rank bonus preserves documents that score #1 for the original query. Position-aware blending prevents the reranker from destroying high-confidence retrieval results.
+Hybrid and structured searches use the same formula. A confident reranker can promote a lower-ranked document, while the retrieval prior favors stronger matches when reranker scores are close. With reranking disabled, the score is simply `1 / rank`.
 
 ### Score Interpretation
 
@@ -1400,7 +1396,8 @@ sub-query's contribution. Abbreviated:
     "vectorScores": [0.540, 0.484],
     "rrf": {
       "rank": 1,
-      "weight": 0.75,
+      "positionScore": 1,
+      "weight": 0.25,
       "baseScore": 0.123,
       "topRankBonus": 0.05,
       "totalScore": 0.173,
@@ -1663,10 +1660,8 @@ Query ──► LLM Expansion ──► [Original, Variant 1, Variant 2]
          (yes/no + logprob confidence)
                 │
                 ▼
-         Position-Aware Blend
-         Rank 1-3:  75% RRF / 25% reranker
-         Rank 4-10: 60% RRF / 40% reranker
-         Rank 11+:  40% RRF / 60% reranker
+         Score Blending
+         25% retrieval prior / 75% reranker
                 │
                 ▼
          Final Results

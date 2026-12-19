@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Let strong reranker scores promote documents past the first fused result in hybrid and structured searches (#1168).
+
 ### Fixed
 
 - Open an already-initialized store without taking the write lock, so read-only commands (`status`, `search`, `get`, `query`) and MCP startup no longer wait out `busy_timeout` and fail while `qmd update` or `qmd embed` is writing (#1133).
