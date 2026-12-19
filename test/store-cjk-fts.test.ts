@@ -51,7 +51,7 @@ import type { CollectionConfig } from "../src/collections.js";
 // Fixtures / helpers
 // =============================================================================
 
-const FTS_CJK_NORMALIZED_VERSION = "1";
+const FTS_CJK_NORMALIZED_VERSION = "2";
 
 let testDir: string;
 
@@ -193,14 +193,11 @@ describe("rebuildFTSForCjkNormalization — bounded source scan", () => {
     // 3.25+ re-validation of dependent trigger bodies).
     expect(fnBody).toContain("documents_fts_rebuild");
     expect(fnBody).toContain("INSERT INTO documents_fts");
-    // DELETE FROM documents_fts on leftover content-external FTS compiles as
-    // SELECT T.name FROM documents (#792). Repair must run inside this
-    // function *before* that DELETE (and before the version-stamp early
-    // return), not only in initializeDatabase.
+    // Repair legacy external-content tables even when the database already
+    // has the current normalization stamp (#792).
     const ensureIdx = fnBody.indexOf("ensureDocumentsFtsSchema");
-    const deleteIdx = fnBody.indexOf("DELETE FROM documents_fts");
     expect(ensureIdx).toBeGreaterThan(-1);
-    expect(deleteIdx).toBeGreaterThan(ensureIdx);
+    expect(fnBody.indexOf("if (cjkRebuildVersion(db)")).toBeGreaterThan(ensureIdx);
   });
 });
 
@@ -221,6 +218,29 @@ describe("rebuildFTSForCjkNormalization — large-library full migration", () =>
       await unlink(dbPath);
     } catch {
       // ignore
+    }
+  });
+
+  test("upgrades Vietnamese terms in a version-one index and in subsequent writes", () => {
+    const seed = openDatabase(dbPath);
+    createBaseSchema(seed);
+    seedDocument(seed, { id: 1, collection: "vi", path: "first.md", title: "Notes", body: "Đường tiếng Việt" });
+    seed.exec(`INSERT INTO documents_fts(rowid, filepath, title, body)
+      VALUES (1, 'vi/first.md', 'Notes', 'Đường tiếng Việt')`);
+    seed.exec("INSERT INTO store_config VALUES ('fts_cjk_normalized_version', '1')");
+    seed.close();
+
+    const store = createStore(dbPath);
+    try {
+      for (const query of ['"duong tieng viet"', '"đường tiếng Việt"']) {
+        expect(store.searchFTS(query, 10).map(hit => hit.displayPath)).toEqual(["vi/first.md"]);
+      }
+      seedDocument(store.db, { id: 2, collection: "vi", path: "second.md", title: "Đèn", body: "điện thoại" });
+      expect(store.searchFTS("den dien thoai", 10).map(hit => hit.displayPath)).toEqual(["vi/second.md"]);
+      store.db.exec("UPDATE documents SET title = 'Đỏ' WHERE id = 2");
+      expect(store.searchFTS("do dien", 10).map(hit => hit.displayPath)).toEqual(["vi/second.md"]);
+    } finally {
+      store.close();
     }
   });
 

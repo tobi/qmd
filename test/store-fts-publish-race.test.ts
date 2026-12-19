@@ -27,7 +27,7 @@ import type { Database } from "../src/db.js";
 import { createStore, _setFtsRebuildBeforePublishHookForTesting } from "../src/store.js";
 import type { CollectionConfig } from "../src/collections.js";
 
-const FTS_CJK_NORMALIZED_VERSION = "1";
+const FTS_CJK_NORMALIZED_VERSION = "2";
 
 let testDir: string;
 let dbPath: string;
