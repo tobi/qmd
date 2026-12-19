@@ -1782,11 +1782,11 @@ export class LlamaCpp implements LLM {
     const maxTokens = this.resolveEmbedTokenLimit();
     if (maxTokens <= 0) return { text, truncated: false, limit: maxTokens };
 
-    const tokens = this.embedModel.tokenize(text);
-    if (tokens.length <= maxTokens) return { text, truncated: false, limit: maxTokens };
-
     // Leave a small margin (4 tokens) for BOS/EOS overhead
     const safeLimit = Math.max(1, maxTokens - 4);
+    const tokens = this.embedModel.tokenize(text);
+    if (tokens.length <= safeLimit) return { text, truncated: false, limit: maxTokens };
+
     const truncatedTokens = tokens.slice(0, safeLimit);
     const truncatedText = this.embedModel.detokenize(truncatedTokens);
     return { text: truncatedText, truncated: true, limit: maxTokens };

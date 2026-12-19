@@ -773,6 +773,29 @@ describe("LlamaCpp embedding truncation", () => {
       model: llm.embedModelUri,
     });
   });
+
+  test("truncates inputs that fit the context size but not the BOS/EOS margin", async () => {
+    const llm = new LlamaCpp({}) as any;
+    const getEmbeddingFor = vi.fn(async (text: string) => ({
+      vector: new Float32Array([0.25, 0.5]),
+      text,
+    }));
+
+    llm.touchActivity = vi.fn();
+    llm.embedModel = {
+      trainContextSize: 8192,
+      tokenize: (text: string) => Array.from({ length: text.length }, () => 1),
+      detokenize: (tokens: readonly number[]) => "x".repeat(tokens.length),
+    };
+    llm.ensureEmbedContext = vi.fn().mockResolvedValue({ getEmbeddingFor });
+
+    await llm.embed("x".repeat(2046));
+    await llm.embed("y".repeat(2044));
+
+    expect(getEmbeddingFor).toHaveBeenCalledTimes(2);
+    expect(getEmbeddingFor).toHaveBeenNthCalledWith(1, "x".repeat(2044));
+    expect(getEmbeddingFor).toHaveBeenNthCalledWith(2, "y".repeat(2044));
+  });
 });
 
 describe("LlamaCpp rerank deduping", () => {
