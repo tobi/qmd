@@ -1060,6 +1060,29 @@ describe("CLI Search Command", () => {
     expect(results[0].line).toBeGreaterThan(0);
     expect(results[0].body).toBeTypeOf("string");
   });
+
+  test("shows the matching section of a long document, past the body cap", async () => {
+    const env = await createIsolatedTestEnv("long-doc-snippet");
+    const collectionDir = join(testDir, `long-doc-snippet-${testCounter}`);
+    await mkdir(collectionDir, { recursive: true });
+    // Over 262,144 characters of unrelated text, then the section that matches.
+    const filler = Array.from({ length: 6000 }, (_, i) => `Line ${i} records an ordinary weekly note about filing.`);
+    const tail = ["", "## Ruling ZZ", "", "Escalate the vendor dispute to the chair."];
+    await writeFile(join(collectionDir, "rulings.md"), [...filler, ...tail].join("\n") + "\n");
+    const added = await runQmd(["collection", "add", collectionDir, "--name", "long"], {
+      dbPath: env.dbPath, configDir: env.configDir, cwd: collectionDir,
+    });
+    expect(added.exitCode).toBe(0);
+
+    const { stdout, exitCode } = await runQmd(["search", "vendor dispute chair", "--json", "-n", "1"], {
+      dbPath: env.dbPath, configDir: env.configDir, cwd: collectionDir,
+    });
+    expect(exitCode).toBe(0);
+    const results = JSON.parse(stdout);
+    expect(results).toHaveLength(1);
+    expect(results[0].line).toBeGreaterThan(filler.length);
+    expect(results[0].snippet).toContain("vendor dispute");
+  });
 });
 
 describe("CLI Get Command", () => {

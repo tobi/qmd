@@ -31,6 +31,7 @@ import {
   resolve,
   enableProductionMode,
   searchFTS,
+  uncappedBody,
   extractSnippet,
   getContextForFile,
   getContextForPath,
@@ -3203,12 +3204,15 @@ function search(query: string, opts: OutputOptions): void {
   const fetchLimit = opts.all ? 100000 : Math.max(50, opts.limit * 2);
   const results = searchFTS(db, query, fetchLimit, collectionSearchFilter(collectionNames), opts.filter);
 
-  // Add context to results
+  // Add context to results. Bodies of very long documents come back capped;
+  // for the rows that will be shown, use the whole text so the snippet shows
+  // the part that matched.
+  const shown = new Set(results.filter(r => r.score >= opts.minScore).slice(0, opts.limit));
   const resultsWithContext = results.map(r => ({
     file: r.filepath,
     displayPath: r.displayPath,
     title: r.title,
-    body: r.body || "",
+    body: shown.has(r) ? uncappedBody(db, r) : r.body || "",
     score: r.score,
     context: getContextForFile(db, r.filepath),
     hash: r.hash,
