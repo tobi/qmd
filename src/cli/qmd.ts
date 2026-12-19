@@ -1,6 +1,7 @@
 import { isBun, openDatabase } from "../db.js";
 import type { Database, SQLiteValue } from "../db.js";
 import fastGlob from "fast-glob";
+import { windowsCloudGlobFs } from "../windows-glob.js";
 import { createCommandProcessor } from "../processors.js";
 import { hasProcessorMode, requireProcessor } from "../processor-store.js";
 import { spawn as nodeSpawn } from "child_process";
@@ -2220,6 +2221,7 @@ async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, coll
     cwd: resolvedPwd,
     onlyFiles: true,
     followSymbolicLinks: false,
+    fs: process.platform === "win32" ? windowsCloudGlobFs() : undefined,
     dot: false,
     ignore: allIgnore,
   });
