@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Set `QMD_VEC_CACHE_MAX_BYTES` to limit each packed vector matrix in bytes. The default is 512 MiB. Set it to `0` to disable the cache (#1166, thanks @railapex).
+
+### Changed
+
+- Speed up repeated vector searches on stable indexes with a bounded in-memory vector cache. Fall back to SQLite during bursts of external writes (#1166).
+
 ### Fixed
 
 - Open an already-initialized store without taking the write lock, so read-only commands (`status`, `search`, `get`, `query`) and MCP startup no longer wait out `busy_timeout` and fail while `qmd update` or `qmd embed` is writing (#1133).
