@@ -1554,6 +1554,7 @@ llm_cache              -- Cached LLM responses (query expansion, rerank scores)
 |----------|---------|-------------|
 | `XDG_CACHE_HOME` | `~/.cache` | Cache directory location |
 | `XDG_CONFIG_HOME` | `~/.config` | Config directory location (where `index.yml` lives) |
+| `QMD_INACTIVITY_TIMEOUT_MS` | `300000` | Model idle timeout in milliseconds. Set to `0` to keep models and contexts resident until the store closes (uses more RAM/VRAM). Values must be integers from 0 to 2147483647. An explicit `LlamaCpp` constructor timeout takes precedence; the setting is read when the instance is created. |
 | `QMD_CONFIG_DIR` | unset | Override the config directory outright (takes precedence over `XDG_CONFIG_HOME`) |
 | `QMD_LLAMA_GPU` | `auto` | Force llama.cpp GPU backend (`metal`, `vulkan`, `cuda`) or disable GPU with `false` |
 | `QMD_FORCE_CPU` | unset | Set to `1`/`true` to force CPU mode before any CUDA/Vulkan/Metal probing. Equivalent CLI flag: `--no-gpu`. |

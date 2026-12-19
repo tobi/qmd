@@ -658,7 +658,7 @@ export type LlamaCppConfig = {
    */
   expandContextSize?: number;
   /**
-   * Inactivity timeout in ms before unloading contexts (default: 2 minutes, 0 to disable).
+   * Inactivity timeout in ms before unloading contexts (default: 5 minutes, 0 to disable).
    *
    * Per node-llama-cpp lifecycle guidance, we prefer keeping models loaded and only disposing
    * contexts when idle, since contexts (and their sequences) are the heavy per-session objects.
@@ -679,6 +679,19 @@ export type LlamaCppConfig = {
  */
 // Default inactivity timeout: 5 minutes (keep models warm during typical search sessions)
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000;
+// Larger delays are clamped to 1 ms by Node's timers rather than being honored.
+const MAX_INACTIVITY_TIMEOUT_MS = 2_147_483_647;
+
+/** Optional process default; an explicit LlamaCppConfig value takes precedence. */
+function inactivityTimeoutFromEnv(value: string | undefined): number {
+  const raw = value?.trim();
+  if (!raw) return DEFAULT_INACTIVITY_TIMEOUT_MS;
+  const timeout = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(timeout) || timeout > MAX_INACTIVITY_TIMEOUT_MS) {
+    throw new Error("QMD_INACTIVITY_TIMEOUT_MS must be an integer from 0 to 2147483647");
+  }
+  return timeout;
+}
 const DEFAULT_EXPAND_CONTEXT_SIZE = 2048;
 
 export type LlamaGpuMode = "auto" | "metal" | "vulkan" | "cuda" | false;
@@ -1116,7 +1129,7 @@ export class LlamaCpp implements LLM {
     }
     this.modelCacheDir = config.modelCacheDir || MODEL_CACHE_DIR;
     this.expandContextSize = resolveExpandContextSize(config.expandContextSize);
-    this.inactivityTimeoutMs = config.inactivityTimeoutMs ?? DEFAULT_INACTIVITY_TIMEOUT_MS;
+    this.inactivityTimeoutMs = config.inactivityTimeoutMs ?? inactivityTimeoutFromEnv(process.env.QMD_INACTIVITY_TIMEOUT_MS);
     this.disposeModelsOnInactivity = config.disposeModelsOnInactivity ?? false;
   }
 
