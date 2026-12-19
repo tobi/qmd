@@ -198,24 +198,72 @@ export function countDocumentsPendingMetadata(db: Database, collectionNames?: st
 
 /**
  * Batch-load canonical metadata for a set of result filepaths
- * (`qmd://collection/path`). One query — never per-result lookups.
+ * (`qmd://collection/path`). Batched queries — never per-result lookups.
  */
 export function getMetadataByFilepath(db: Database, filepaths: readonly string[]): Map<string, DocumentMetadata> {
   const metadataByFilepath = new Map<string, DocumentMetadata>();
   if (filepaths.length === 0) return metadataByFilepath;
 
-  const placeholders = filepaths.map(() => "?").join(", ");
-  const rows = db.prepare(`
-    SELECT 'qmd://' || d.collection || '/' || d.path AS filepath, dm.metadata_json
-    FROM documents d
-    JOIN document_metadata dm ON dm.document_id = d.id
-    WHERE d.active = 1
-      AND 'qmd://' || d.collection || '/' || d.path IN (${placeholders})
-  `).all(...filepaths) as { filepath: string; metadata_json: string }[];
-
-  for (const row of rows) {
-    metadataByFilepath.set(row.filepath, parseMetadataJson(row.metadata_json));
+  // Group qmd://collection/path inputs by collection so SQLite uses the
+  // UNIQUE(collection, path) index instead of full-scanning documents on a
+  // computed `'qmd://' || collection || '/' || path` expression.
+  const pathsByCollection = new Map<string, Set<string>>();
+  for (const fp of filepaths) {
+    if (!fp.startsWith("qmd://")) continue;
+    const rest = fp.slice(6);
+    const slashIdx = rest.indexOf("/");
+    if (slashIdx <= 0) continue;
+    const collection = rest.slice(0, slashIdx);
+    const path = rest.slice(slashIdx + 1);
+    let set = pathsByCollection.get(collection);
+    if (!set) {
+      set = new Set();
+      pathsByCollection.set(collection, set);
+    }
+    set.add(path);
   }
+  if (pathsByCollection.size === 0) return metadataByFilepath;
+
+  // Batch OR clauses and bound parameters well below SQLite's expression-depth
+  // (1000) and variable-count (32766) limits while keeping index lookups fast.
+  const MAX_CLAUSES_PER_QUERY = 100;
+  const MAX_PARAMS_PER_QUERY = 900;
+  let clauses: string[] = [];
+  let params: string[] = [];
+
+  const flushBatch = (): void => {
+    if (clauses.length === 0) return;
+    const rows = db.prepare(`
+      SELECT 'qmd://' || d.collection || '/' || d.path AS filepath, dm.metadata_json
+      FROM documents d
+      JOIN document_metadata dm ON dm.document_id = d.id
+      WHERE d.active = 1
+        AND (${clauses.join(" OR ")})
+    `).all(...params) as { filepath: string; metadata_json: string }[];
+
+    for (const row of rows) {
+      metadataByFilepath.set(row.filepath, parseMetadataJson(row.metadata_json));
+    }
+    clauses = [];
+    params = [];
+  };
+
+  for (const [collection, paths] of pathsByCollection) {
+    const pathList = Array.from(paths);
+    for (let offset = 0; offset < pathList.length; offset += MAX_PARAMS_PER_QUERY - 1) {
+      const slice = pathList.slice(offset, offset + MAX_PARAMS_PER_QUERY - 1);
+      const neededParams = 1 + slice.length;
+      if (
+        clauses.length >= MAX_CLAUSES_PER_QUERY ||
+        (clauses.length > 0 && params.length + neededParams > MAX_PARAMS_PER_QUERY)
+      ) {
+        flushBatch();
+      }
+      clauses.push(`(d.collection = ? AND d.path IN (${slice.map(() => "?").join(", ")}))`);
+      params.push(collection, ...slice);
+    }
+  }
+  flushBatch();
   return metadataByFilepath;
 }
 
