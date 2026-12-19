@@ -6816,7 +6816,13 @@ export function extractSnippet(body: string, query: string, maxLen = 500, chunkP
     return extractSnippet(body, query, maxLen, undefined, undefined, intent);
   }
 
-  if (snippetText.length > maxLen) snippetText = snippetText.substring(0, maxLen - 3) + "...";
+  // Either edge of the context window or the length limit can split a surrogate pair.
+  // Strip partial characters before the ellipsis hides the cut.
+  const truncated = snippetText.length > maxLen;
+  if (truncated || searchBody.length < body.length) {
+    const visible = truncated ? snippetText.substring(0, maxLen - 3) : snippetText;
+    snippetText = stripUnpairedSurrogates(visible) + (truncated ? "..." : "");
+  }
 
   const absoluteStart = lineOffset + start + 1; // 1-indexed
   const snippetLineCount = snippetLines.length;
