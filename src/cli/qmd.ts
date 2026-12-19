@@ -17,7 +17,7 @@ import {
   waitForDaemonPidfileOwnership,
 } from "./mcp-pid.js";
 import { EMBED_LOCK_BUSY_MESSAGE } from "./embed-lock.js";
-import { fileURLToPath } from "url";
+import { fileURLToPath, pathToFileURL } from "url";
 import { basename, dirname, join as pathJoin, relative as relativePath, resolve as pathResolve } from "path";
 import { parseArgs } from "util";
 import type { HttpServerHandle } from "../mcp/server.js";
@@ -262,6 +262,19 @@ function mcpDaemonPaths(): { cacheDir: string; pidPath: string; logPath: string 
     pidPath: resolve(cacheDir, pidFile),
     logPath: resolve(cacheDir, logFile),
   };
+}
+
+/**
+ * Command-line arguments for the HTTP daemon's process. Under Node a TypeScript
+ * checkout runs through tsx's loader, passed to `--import` as a file URL: Node
+ * resolves the flag like an import specifier, so a bare path fails on Windows
+ * (`D:` reads as a URL scheme) and anywhere the path holds `#` or `%`. Bun runs
+ * the source itself, and its `--import` accepts only a path.
+ */
+export function mcpDaemonSpawnArgs(selfPath: string, daemonArgs: string[], bun: boolean = isBun): string[] {
+  if (!selfPath.endsWith(".ts") || bun) return [selfPath, ...daemonArgs];
+  const tsxLoader = pathJoin(dirname(selfPath), "..", "..", "node_modules", "tsx", "dist", "esm", "index.mjs");
+  return ["--import", pathToFileURL(tsxLoader).href, selfPath, ...daemonArgs];
 }
 
 function setIndexName(name: string | null): void {
@@ -5261,9 +5274,7 @@ if (isMain) {
           const selfPath = fileURLToPath(import.meta.url);
           const indexArgs = cli.values.index ? ["--index", String(cli.values.index)] : [];
           const hostArgs = host ? ["--host", host] : [];
-          const spawnArgs = selfPath.endsWith(".ts")
-            ? ["--import", pathJoin(dirname(selfPath), "..", "..", "node_modules", "tsx", "dist", "esm", "index.mjs"), selfPath, ...indexArgs, "mcp", "--http", "--port", String(port), ...hostArgs]
-            : [selfPath, ...indexArgs, "mcp", "--http", "--port", String(port), ...hostArgs];
+          const spawnArgs = mcpDaemonSpawnArgs(selfPath, [...indexArgs, "mcp", "--http", "--port", String(port), ...hostArgs]);
           const child = nodeSpawn(process.execPath, spawnArgs, {
             stdio: ["ignore", logFd, logFd],
             detached: true,

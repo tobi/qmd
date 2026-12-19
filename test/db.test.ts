@@ -4,6 +4,7 @@
 
 import { describe, test, expect, afterEach } from "vitest";
 import { openDatabase } from "../src/db.js";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -124,5 +125,29 @@ describe("openDatabase", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  test("close() releases the connection while prepared statements are still referenced", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "qmd-close-"));
+    const dbPath = join(dir, "close.sqlite");
+    let failure: unknown = null;
+    try {
+      const db = openDatabase(dbPath);
+      db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+      const stmt = db.prepare("SELECT id FROM t");
+      stmt.all();
+      db.close();
+
+      // The last connection to close checkpoints and removes the WAL; a
+      // connection kept open by `stmt` would leave it.
+      expect(existsSync(`${dbPath}-wal`)).toBe(false);
+      expect(() => stmt.all()).toThrow();
+    } catch (error) {
+      failure = error;
+    }
+    // On Windows that open connection also makes this rm fail with EBUSY;
+    // report the assertion above instead of the teardown error.
+    await rm(dir, { recursive: true, force: true }).catch((error: unknown) => { failure ??= error; });
+    if (failure) throw failure;
   });
 });
