@@ -10,6 +10,7 @@ import type {
   LlamaEmbeddingContext,
   Token as LlamaToken,
 } from "node-llama-cpp";
+import { RemoteQMD } from "./remote-qmd.js";
 
 type StdoutChunk = string | Uint8Array;
 type WriteCallback = (err?: Error | null) => void;
@@ -120,6 +121,24 @@ export function formatDocForEmbedding(text: string, title?: string, modelUri?: s
     return title ? `${title}\n${text}` : text;
   }
   return `title: ${title || "none"} | text: ${text}`;
+}
+
+/**
+ * Detect node-llama-cpp's pre-allocation VRAM ceiling errors and its native
+ * out-of-memory variants. Used by lowVram embed reclaim to decide whether
+ * disposing the heavy generate/rerank models could free enough VRAM to
+ * recover. Conservative on purpose — too broad and we'd evict on unrelated
+ * failures; too narrow and we'd miss the case the feature targets.
+ */
+export function isInsufficientVramError(error: unknown): boolean {
+  if (!error) return false;
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    /too large for the available VRAM/i.test(message)
+    || /Failed to create any (embedding|rerank) context/i.test(message)
+    || /insufficient VRAM/i.test(message)
+    || /out of memory/i.test(message)
+  );
 }
 
 // =============================================================================
@@ -249,7 +268,7 @@ export type LLMSessionOptions = {
 export interface ILLMSession {
   embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null>;
   embedBatch(texts: string[], options?: EmbedOptions): Promise<(EmbeddingResult | null)[]>;
-  expandQuery(query: string, options?: { context?: string; includeLexical?: boolean }): Promise<Queryable[]>;
+  expandQuery(query: string, options?: { context?: string; includeLexical?: boolean; intent?: string }): Promise<Queryable[]>;
   rerank(query: string, documents: RerankDocument[], options?: RerankOptions): Promise<RerankResult>;
   /** Whether this session is still valid (not released or aborted) */
   readonly isValid: boolean;
@@ -614,6 +633,11 @@ export interface LLM {
   embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null>;
 
   /**
+   * Batch embed multiple texts efficiently
+   */
+  embedBatch(texts: string[], options?: EmbedOptions): Promise<(EmbeddingResult | null)[]>;
+
+  /**
    * Generate text completion
    */
   generate(prompt: string, options?: GenerateOptions): Promise<GenerateResult | null>;
@@ -627,13 +651,40 @@ export interface LLM {
    * Expand a search query into multiple variations for different backends.
    * Returns a list of Queryable objects.
    */
-  expandQuery(query: string, options?: { context?: string, includeLexical?: boolean }): Promise<Queryable[]>;
+  expandQuery(query: string, options?: { context?: string, includeLexical?: boolean, intent?: string }): Promise<Queryable[]>;
 
   /**
    * Rerank documents by relevance to a query
    * Returns list of documents with relevance scores (higher = more relevant)
    */
   rerank(query: string, documents: RerankDocument[], options?: RerankOptions): Promise<RerankResult>;
+
+  /**
+   * Tokenize text using the embedding model's tokenizer.
+   * Returns an array of token IDs (or dummy array of correct length for remote).
+   */
+  tokenize(text: string): Promise<readonly unknown[]>;
+
+  /**
+   * Name of the embed model in use. Optional — local backends know it
+   * synchronously; remote backends may not have it resolved until first
+   * `/health` call. Consumers fall back to `DEFAULT_EMBED_MODEL` when undefined.
+   */
+  readonly embedModelName?: string;
+
+  /** Name of the generation model in use. Same caveats as `embedModelName`. */
+  readonly generateModelName?: string;
+
+  /** Name of the rerank model in use. Same caveats as `embedModelName`. */
+  readonly rerankModelName?: string;
+
+  /**
+   * Optional warm-up hook. Backends that resolve metadata asynchronously
+   * (e.g. RemoteQMD fetching model names from `/health`) implement this so
+   * callers can await first-use readiness before reading `embedModelName`
+   * and friends. Local backends omit it.
+   */
+  ready?(): Promise<void>;
 
   /**
    * Dispose of resources
@@ -672,6 +723,27 @@ export type LlamaCppConfig = {
    * memory reclaim.
    */
   disposeModelsOnInactivity?: boolean;
+  /**
+   * Low-VRAM mode (default: false).
+   *
+   * The pipeline stages (expand → embed → search → rerank) are inherently sequential,
+   * so when this is enabled the heavy generate and rerank models are disposed
+   * immediately after each use, while the embed model (308 MiB of weights) stays
+   * resident. Measured on an RTX 3090 Ti with the GPU otherwise free: about 1.2 GB
+   * resident between queries instead of 4.8 GB, and a 3.8 GB peak instead of 5.4 GB,
+   * at the cost of per-stage load latency (~3.7 s → ~6.1 s per hybrid query).
+   *
+   * Use when the GPU is shared with another large model (e.g. Ollama) or on
+   * memory-constrained GPUs where loading all three at once fails. Addresses #275
+   * for both `qmd serve` and one-shot commands like `qmd query`.
+   *
+   * Concurrency: `expandQuery` and `rerank` calls are serialized internally so a
+   * dispose can never race with another caller's in-flight use of the same model.
+   * `embed` / `embedBatch` continue to run in parallel.
+   *
+   * Can also be set via QMD_LOW_VRAM=1.
+   */
+  lowVram?: boolean;
 };
 
 /**
@@ -1040,7 +1112,7 @@ class LlmResourceLifecycle {
  */
 const llmLifecycles = new WeakMap<object, LlmResourceLifecycle>();
 
-function lifecycleFor(llm: LlamaCpp): LlmResourceLifecycle {
+function lifecycleFor(llm: LLM): LlmResourceLifecycle {
   let lifecycle = llmLifecycles.get(llm);
   if (!lifecycle) {
     lifecycle = new LlmResourceLifecycle();
@@ -1090,6 +1162,14 @@ export class LlamaCpp implements LLM {
    */
   private readonly lifecycle: LlmResourceLifecycle;
 
+  // Low-VRAM mode: dispose generate/rerank models after each use so VRAM peaks
+  // near 3.8 GB instead of 5.4 GB on a free GPU. Calls to expandQuery and rerank
+  // serialize through per-method chains to prevent dispose from racing with
+  // another caller's in-flight use of the same model.
+  private lowVram: boolean;
+  private generateChain: Promise<unknown> = Promise.resolve();
+  private rerankChain: Promise<unknown> = Promise.resolve();
+
   constructor(config: LlamaCppConfig = {}) {
     // STRUCTURAL INVARIANT: the launcher (bin/qmd) and the Nix flake wrapper
     // set GGML_METAL_NO_RESIDENCY=1 on darwin BEFORE the native binding loads,
@@ -1118,6 +1198,7 @@ export class LlamaCpp implements LLM {
     this.expandContextSize = resolveExpandContextSize(config.expandContextSize);
     this.inactivityTimeoutMs = config.inactivityTimeoutMs ?? DEFAULT_INACTIVITY_TIMEOUT_MS;
     this.disposeModelsOnInactivity = config.disposeModelsOnInactivity ?? false;
+    this.lowVram = config.lowVram ?? process.env.QMD_LOW_VRAM === "1";
   }
 
   /** Current resource lifecycle state (diagnostics and lifecycle tests). */
@@ -1258,6 +1339,7 @@ export class LlamaCpp implements LLM {
     for (const ctx of rerank) {
       await ctx.dispose();
     }
+    this.rerankContextSize = null;
 
     // Optionally dispose models too (opt-in)
     if (this.disposeModelsOnInactivity) {
@@ -1656,10 +1738,57 @@ export class LlamaCpp implements LLM {
   // was insufficient.  4096 comfortably fits the largest real-world chunks
   // while staying well below the 40 960-token auto size.
   // Override with QMD_RERANK_CONTEXT_SIZE env var if you need more headroom.
-  private static readonly RERANK_CONTEXT_SIZE: number = (() => {
-    const v = parseInt(process.env.QMD_RERANK_CONTEXT_SIZE ?? "", 10);
-    return Number.isFinite(v) && v > 0 ? v : 4096;
-  })();
+  private static readonly RERANK_CONTEXT_SIZE_DEFAULT = 4096;
+  // Shrink-under-pressure fallback when free VRAM cannot fit the default.
+  private static readonly RERANK_CONTEXT_SIZE_TIGHT = 2048;
+  // Threshold below which we shrink to the tight size.  The default 4096
+  // context budgets ~1.15 GB under the cost model below; the remaining ~350 MB
+  // of the threshold is margin for the rerank model and concurrent
+  // allocations.  Picked empirically — see the cost model below.
+  private static readonly RERANK_VRAM_SHRINK_THRESHOLD_MB = 1500;
+  // Cost model: budget 0.28 MB per token for a rerank context with flash
+  // attention (1,147 MB at 4096, 573 MB at 2048).  Measured with
+  // node-llama-cpp 3.22.3 on an RTX 3090 Ti, a context holds 526 MiB (4096)
+  // and 300 MiB (2048) after first use, so the budget is conservative.  Used by
+  // `computeParallelism` to budget each context's VRAM footprint against
+  // the actual chosen size, not a constant that assumed 2048.
+  private static readonly RERANK_CTX_MB_PER_TOKEN = 0.28;
+
+  // Tracks the size actually used to allocate the live rerank contexts.
+  // `rerankImpl` needs this to compute the truncation budget against the
+  // real allocation, not a static guess.  Cleared whenever the contexts
+  // are torn down so the next `ensureRerankContexts` call re-probes VRAM.
+  private rerankContextSize: number | null = null;
+
+  /**
+   * Pick a rerank context size that fits available VRAM.
+   *
+   * Order:
+   * 1. `QMD_RERANK_CONTEXT_SIZE` env override — always wins, no probe.
+   * 2. CPU mode (CPU offload forced or no GPU) — keeps the 4096 default
+   *    since CPU RAM is plentiful and the cost model doesn't apply.
+   * 3. GPU probe — query `getVramState`, shrink to 2048 when free VRAM
+   *    is below the threshold.  A probe failure conservatively falls
+   *    back to the 4096 default (caller's existing reclaim/retry path
+   *    will catch a VRAM-too-tight allocation).
+   */
+  private async resolveRerankContextSize(): Promise<number> {
+    const envValue = parseInt(process.env.QMD_RERANK_CONTEXT_SIZE ?? "", 10);
+    if (Number.isFinite(envValue) && envValue > 0) return envValue;
+    const llama = await this.ensureLlama();
+    if (this.isCpuOffloadForced() || !llama.gpu) {
+      return LlamaCpp.RERANK_CONTEXT_SIZE_DEFAULT;
+    }
+    try {
+      const vram = await llama.getVramState();
+      const freeMB = vram.free / (1024 * 1024);
+      return freeMB < LlamaCpp.RERANK_VRAM_SHRINK_THRESHOLD_MB
+        ? LlamaCpp.RERANK_CONTEXT_SIZE_TIGHT
+        : LlamaCpp.RERANK_CONTEXT_SIZE_DEFAULT;
+    } catch {
+      return LlamaCpp.RERANK_CONTEXT_SIZE_DEFAULT;
+    }
+  }
 
   private static readonly EMBED_CONTEXT_SIZE: number = (() => {
     const v = parseInt(process.env.QMD_EMBED_CONTEXT_SIZE ?? "", 10);
@@ -1681,16 +1810,24 @@ export class LlamaCpp implements LLM {
     this.rerankContextsCreatePromise = (async () => {
       this.touchActivity();
       const model = await this.ensureRerankModel();
-      const n = Math.min(await this.computeParallelism(1000), 4);
+      const contextSize = await this.resolveRerankContextSize();
+      this.rerankContextSize = contextSize;
+      // perContextMB derives from the *actual* chosen size, so parallelism
+      // is budgeted for the 4096 default and the 2048 fallback alike.
+      const perContextMB = Math.ceil(contextSize * LlamaCpp.RERANK_CTX_MB_PER_TOKEN);
+      const n = Math.min(await this.computeParallelism(perContextMB), 4);
       const threads = await this.threadsPerContext(n);
       for (let i = 0; i < n; i++) {
         try {
           this.rerankContexts.push(await model.createRankingContext({
-            contextSize: LlamaCpp.RERANK_CONTEXT_SIZE,
+            contextSize,
             ...(threads > 0 ? { threads } : {}),
           }));
         } catch (error) {
           if (this.rerankContexts.length === 0) {
+            // In low-VRAM mode a VRAM failure must propagate so withReclaim
+            // can evict heavies and retry instead of silently degrading.
+            if (this.lowVram && isInsufficientVramError(error)) throw error;
             // Surface the underlying failure (e.g. out of VRAM). A previous
             // "retry without flash attention" path was dead: ranking contexts
             // never accepted that option, so the retry repeated identical
@@ -1804,25 +1941,29 @@ export class LlamaCpp implements LLM {
       this.touchActivity();
 
       try {
-        const context = await this.ensureEmbedContext();
-
-        // Guard: truncate text that exceeds model context window to prevent GGML crash
-        const { text: safeText, truncated, limit } = await this.truncateToContextSize(text);
-        if (truncated) {
-          console.warn(`⚠ Text truncated to fit embedding context (${limit} tokens)`);
-        }
-
-        const embedding = await context.getEmbeddingFor(safeText);
-
-        return {
-          embedding: Array.from(embedding.vector),
-          model: options.model ?? this.embedModelUri,
-        };
+        return await this.withReclaim("embed", () => this.embedImpl(text, options));
       } catch (error) {
         console.error("Embedding error:", error);
         return null;
       }
     });
+  }
+
+  private async embedImpl(text: string, options: EmbedOptions): Promise<EmbeddingResult> {
+    const context = await this.ensureEmbedContext();
+
+    // Guard: truncate text that exceeds model context window to prevent GGML crash
+    const { text: safeText, truncated, limit } = await this.truncateToContextSize(text);
+    if (truncated) {
+      console.warn(`⚠ Text truncated to fit embedding context (${limit} tokens)`);
+    }
+
+    const embedding = await context.getEmbeddingFor(safeText);
+
+    return {
+      embedding: Array.from(embedding.vector),
+      model: options.model ?? this.embedModelUri,
+    };
   }
 
   /**
@@ -1849,63 +1990,67 @@ export class LlamaCpp implements LLM {
     this.touchActivity();
 
     try {
-      const contexts = await this.ensureEmbedContexts();
-      const n = contexts.length;
+      return await this.withReclaim("embed", () => this.embedBatchImpl(texts, options));
+    } catch (error) {
+      console.error("Batch embedding error:", error);
+      return texts.map(() => null);
+    }
+  }
 
-      if (n === 1) {
-        // Single context: sequential (no point splitting)
-        const context = contexts[0]!;
-        const embeddings: ({ embedding: number[]; model: string } | null)[] = [];
-        for (const text of texts) {
+  private async embedBatchImpl(texts: string[], options: EmbedOptions): Promise<(EmbeddingResult | null)[]> {
+    const contexts = await this.ensureEmbedContexts();
+    const n = contexts.length;
+
+    if (n === 1) {
+      // Single context: sequential (no point splitting)
+      const context = contexts[0]!;
+      const embeddings: ({ embedding: number[]; model: string } | null)[] = [];
+      for (const text of texts) {
+        try {
+          const { text: safeText, truncated, limit } = await this.truncateToContextSize(text);
+          if (truncated) {
+            console.warn(`⚠ Batch text truncated to fit embedding context (${limit} tokens)`);
+          }
+          const embedding = await context.getEmbeddingFor(safeText);
+          this.touchActivity();
+          embeddings.push({ embedding: Array.from(embedding.vector), model: options.model ?? this.embedModelUri });
+        } catch (err) {
+          console.error("Embedding error for text:", err);
+          embeddings.push(null);
+        }
+      }
+      return embeddings;
+    }
+
+    // Multiple contexts: split texts across contexts for parallel evaluation
+    const chunkSize = Math.ceil(texts.length / n);
+    const chunks = Array.from({ length: n }, (_, i) =>
+      texts.slice(i * chunkSize, (i + 1) * chunkSize)
+    );
+
+    const chunkResults = await Promise.all(
+      chunks.map(async (chunk, i) => {
+        const ctx = contexts[i]!;
+        const results: (EmbeddingResult | null)[] = [];
+        for (const text of chunk) {
           try {
             const { text: safeText, truncated, limit } = await this.truncateToContextSize(text);
             if (truncated) {
               console.warn(`⚠ Batch text truncated to fit embedding context (${limit} tokens)`);
             }
-            const embedding = await context.getEmbeddingFor(safeText);
+            const embedding = await ctx.getEmbeddingFor(safeText);
             this.touchActivity();
-            embeddings.push({ embedding: Array.from(embedding.vector), model: options.model ?? this.embedModelUri });
+            results.push({ embedding: Array.from(embedding.vector), model: options.model ?? this.embedModelUri });
           } catch (err) {
             console.error("Embedding error for text:", err);
-            embeddings.push(null);
+            results.push(null);
           }
         }
-        return embeddings;
-      }
+        return results;
+      })
+    );
 
-      // Multiple contexts: split texts across contexts for parallel evaluation
-      const chunkSize = Math.ceil(texts.length / n);
-      const chunks = Array.from({ length: n }, (_, i) =>
-        texts.slice(i * chunkSize, (i + 1) * chunkSize)
-      );
-
-      const chunkResults = await Promise.all(
-        chunks.map(async (chunk, i) => {
-          const ctx = contexts[i]!;
-          const results: (EmbeddingResult | null)[] = [];
-          for (const text of chunk) {
-            try {
-              const { text: safeText, truncated, limit } = await this.truncateToContextSize(text);
-              if (truncated) {
-                console.warn(`⚠ Batch text truncated to fit embedding context (${limit} tokens)`);
-              }
-              const embedding = await ctx.getEmbeddingFor(safeText);
-              this.touchActivity();
-              results.push({ embedding: Array.from(embedding.vector), model: options.model ?? this.embedModelUri });
-            } catch (err) {
-              console.error("Embedding error for text:", err);
-              results.push(null);
-            }
-          }
-          return results;
-        })
-      );
-
-      return chunkResults.flat();
-    } catch (error) {
-      console.error("Batch embedding error:", error);
-      return texts.map(() => null);
-    }
+    return chunkResults.flat();
   }
 
   async generate(prompt: string, options: GenerateOptions = {}): Promise<GenerateResult | null> {
@@ -1978,6 +2123,31 @@ export class LlamaCpp implements LLM {
   // ==========================================================================
 
   async expandQuery(query: string, options: { context?: string, includeLexical?: boolean } = {}): Promise<Queryable[]> {
+    if (!this.lowVram) {
+      return this.expandQueryImpl(query, options);
+    }
+    // Low-VRAM: serialize and dispose the generate model after each call so
+    // peak VRAM stays bounded. Concurrent callers queue through generateChain.
+    // withReclaim retries if loading generate or creating its context fails
+    // for lack of VRAM: it drains the rerank chain and disposes rerank, then
+    // retries. When every attempt fails, expansion degrades to the plain
+    // query, as it does outside low-VRAM mode.
+    const next = this.generateChain.then(async () => {
+      try {
+        return await this.withReclaim("generate", () => this.expandQueryImpl(query, options));
+      } catch (error) {
+        if (!isInsufficientVramError(error)) throw error;
+        console.error("Structured query expansion failed:", error);
+        return LlamaCpp.plainQueryExpansion(query, options.includeLexical ?? true);
+      } finally {
+        await this.disposeGenerateModel();
+      }
+    });
+    this.generateChain = next.catch(() => undefined);
+    return next as Promise<Queryable[]>;
+  }
+
+  private async expandQueryImpl(query: string, options: { context?: string, includeLexical?: boolean } = {}): Promise<Queryable[]> {
     if (this._ciMode) throw new Error("LLM operations are disabled in CI (set CI=true)");
     return this.withOperationLease(() => this.expandQueryOnContext(query, options));
   }
@@ -2005,7 +2175,9 @@ export class LlamaCpp implements LLM {
 
     // Set up inside the try so any failure (grammar creation, context
     // allocation/VRAM, session prompt) falls back to the original query
-    // instead of propagating and failing the caller's operation.
+    // instead of propagating and failing the caller's operation. In low-VRAM
+    // mode a VRAM failure propagates instead, so withReclaim can evict heavies
+    // and retry.
     let genContext: Awaited<ReturnType<LlamaModel["createContext"]>> | undefined;
     let sequence: { dispose: () => void | Promise<void> } | undefined;
     try {
@@ -2072,14 +2244,18 @@ export class LlamaCpp implements LLM {
       ];
       return includeLexical ? fallback : fallback.filter(q => q.type !== 'lex');
     } catch (error) {
+      if (this.lowVram && isInsufficientVramError(error)) throw error;
       console.error("Structured query expansion failed:", error);
-      // Fallback to original query
-      const fallback: Queryable[] = [{ type: 'vec', text: query }];
-      if (includeLexical) fallback.unshift({ type: 'lex', text: query });
-      return fallback;
+      return LlamaCpp.plainQueryExpansion(query, includeLexical);
     } finally {
       if (genContext) await disposeSequenceThenContext(sequence, genContext);
     }
+  }
+
+  private static plainQueryExpansion(query: string, includeLexical: boolean): Queryable[] {
+    const fallback: Queryable[] = [{ type: 'vec', text: query }];
+    if (includeLexical) fallback.unshift({ type: 'lex', text: query });
+    return fallback;
   }
 
   // Qwen3 reranker chat template overhead (system prompt, tags, separators).
@@ -2104,6 +2280,28 @@ export class LlamaCpp implements LLM {
         return jevReranker.rerank(query, documents, options.signal);
       });
     }
+    if (!this.lowVram) {
+      return this.rerankImpl(query, documents, options);
+    }
+    // Low-VRAM: serialize and dispose the rerank model after each call.
+    // withReclaim retries once if loading rerank fails for lack of VRAM:
+    // it drains the generate chain and disposes generate, then retries.
+    const next = this.rerankChain.then(async () => {
+      try {
+        return await this.withReclaim("rerank", () => this.rerankImpl(query, documents, options));
+      } finally {
+        await this.disposeRerankModel();
+      }
+    });
+    this.rerankChain = next.catch(() => undefined);
+    return next as Promise<RerankResult>;
+  }
+
+  private async rerankImpl(
+    query: string,
+    documents: RerankDocument[],
+    options: RerankOptions = {}
+  ): Promise<RerankResult> {
     if (this._ciMode) throw new Error("LLM operations are disabled in CI (set CI=true)");
     return this.withOperationLease(() => this.rerankOnContexts(query, documents));
   }
@@ -2123,9 +2321,13 @@ export class LlamaCpp implements LLM {
     const model = await this.ensureRerankModel();
 
     // Truncate documents that would exceed the rerank context size.
-    // Budget = contextSize - template overhead - query tokens
+    // Budget = contextSize - template overhead - query tokens.
+    // The size matches whatever `ensureRerankContexts` actually allocated
+    // (`resolveRerankContextSize` may have shrunk it under VRAM pressure),
+    // so the budget never under-truncates relative to the live context.
     const queryTokens = model.tokenize(query).length;
-    const maxDocTokens = LlamaCpp.RERANK_CONTEXT_SIZE - LlamaCpp.RERANK_TEMPLATE_OVERHEAD - queryTokens;
+    const contextSize = this.rerankContextSize ?? LlamaCpp.RERANK_CONTEXT_SIZE_DEFAULT;
+    const maxDocTokens = contextSize - LlamaCpp.RERANK_TEMPLATE_OVERHEAD - queryTokens;
     const truncationCache = new Map<string, string>();
 
     const truncatedDocs = documents.map((doc) => {
@@ -2238,6 +2440,156 @@ export class LlamaCpp implements LLM {
   }
 
   /**
+   * Wrap a heavy-model operation so that, in lowVram mode, an insufficient-VRAM
+   * failure triggers a one-shot recovery: drain the OTHER models' chains (so
+   * their in-flight callers complete their own finally-dispose), dispose those
+   * models defensively, then retry the operation once.
+   *
+   * The `needs` argument names which model the operation requires — we never
+   * dispose or await our own chain. `"generate"` (used by expandQuery) frees
+   * rerank; `"rerank"` (used by rerank) frees generate; `"embed"` frees both,
+   * since embed doesn't sit on either chain.
+   *
+   * Awaiting our own chain would deadlock — we're already inside its current
+   * link. The `needs` discrimination prevents that.
+   *
+   * Outside lowVram mode, this is a pass-through.
+   */
+  private async withReclaim<T>(needs: "embed" | "generate" | "rerank", fn: () => Promise<T>): Promise<T> {
+    if (!this.lowVram) return fn();
+    try {
+      return await fn();
+    } catch (error) {
+      if (!isInsufficientVramError(error)) throw error;
+      await this.reclaimNonNeededHeavies(needs);
+      try {
+        return await fn();
+      } catch (retryError) {
+        if (!isInsufficientVramError(retryError)) throw retryError;
+        // Second pass: the embed model is the only heavy weight we held back
+        // on pass one. Drop it now (308 MiB of weights) and try once more. Skip when the
+        // caller is embed itself — it cannot make progress without the model.
+        if (needs === "embed") throw retryError;
+        await this.bestEffort(() => this.disposeEmbedModel(), "disposeEmbedModel");
+        return await fn();
+      }
+    }
+  }
+
+  /**
+   * First-pass reclaim: drop everything that isn't what the caller needs.
+   * Generate + rerank models go entirely; embed contexts are released but
+   * the embed model is kept (small, and reload cost dominates the win on
+   * cards with plenty of headroom). The embed-model evict is the second-
+   * pass escalation in `withReclaim`.
+   *
+   * Each dispose runs best-effort: a failure is logged but does not skip
+   * the remaining disposes or abort the retry. A retry against a partially
+   * reclaimed state is still more likely to succeed than no retry at all,
+   * and the original VRAM error is more informative than a dispose error.
+   */
+  private async reclaimNonNeededHeavies(needs: "embed" | "generate" | "rerank"): Promise<void> {
+    const drains: Promise<unknown>[] = [];
+    const disposes: { label: string; fn: () => Promise<void> }[] = [];
+    if (needs !== "generate") {
+      drains.push(this.generateChain);
+      disposes.push({ label: "disposeGenerateModel", fn: () => this.disposeGenerateModel() });
+    }
+    if (needs !== "rerank") {
+      drains.push(this.rerankChain);
+      disposes.push({ label: "disposeRerankModel", fn: () => this.disposeRerankModel() });
+    }
+    if (needs !== "embed") {
+      disposes.push({ label: "disposeEmbedContexts", fn: () => this.disposeEmbedContexts() });
+    }
+    await Promise.allSettled(drains);
+    for (const { label, fn } of disposes) {
+      await this.bestEffort(fn, label);
+    }
+  }
+
+  private async bestEffort(fn: () => Promise<void>, label: string): Promise<void> {
+    try {
+      await fn();
+    } catch (error) {
+      console.warn(`LlamaCpp reclaim: ${label} failed, continuing:`, error);
+    }
+  }
+
+  /**
+   * Dispose the generate model and reset its load promise so the next call
+   * to expandQuery lazily reloads it. Only safe to call between serialized
+   * expandQuery calls — the lowVram chain handles that.
+   */
+  private async disposeGenerateModel(): Promise<void> {
+    if (this.lifecycle.isTerminal) return;
+    const model = this.generateModel;
+    this.generateModel = null;
+    this.generateModelLoadPromise = null;
+    if (model) {
+      await model.dispose();
+    }
+  }
+
+  /**
+   * Dispose embedding contexts (68 MiB each when created, up to ~128 MiB after use) but keep the embed model
+   * resident. Used by withReclaim on non-embed paths to free a few hundred MB
+   * of context VRAM without paying the embed model's reload cost. The next
+   * embed call lazily recreates the contexts.
+   *
+   * Embed has no serialization chain, so a concurrent in-flight embed could
+   * be mid-call against a context we dispose here. That collision implies
+   * VRAM is already exhausted (which is why withReclaim fired); the embed
+   * caller's null-return contract absorbs the failure on retry.
+   */
+  private async disposeEmbedContexts(): Promise<void> {
+    if (this.lifecycle.isTerminal) return;
+    const contexts = this.embedContexts;
+    this.embedContexts = [];
+    this.embedContextsCreatePromise = null;
+    for (const ctx of contexts) {
+      await ctx.dispose();
+    }
+  }
+
+  /**
+   * Drop the embed model and any live contexts that depend on it. Used as
+   * `withReclaim`'s second-pass escalation when first-pass eviction (which
+   * keeps the embed model resident) didn't free enough VRAM. Next embed call
+   * pays a one-time reload cost (~200 ms from a hot disk cache).
+   */
+  private async disposeEmbedModel(): Promise<void> {
+    if (this.lifecycle.isTerminal) return;
+    await this.disposeEmbedContexts();
+    const model = this.embedModel;
+    this.embedModel = null;
+    this.embedModelLoadPromise = null;
+    if (model) {
+      await model.dispose();
+    }
+  }
+
+  /**
+   * Dispose the rerank model and its ranking contexts, then reset the load
+   * promise. Only safe to call between serialized rerank calls.
+   */
+  private async disposeRerankModel(): Promise<void> {
+    if (this.lifecycle.isTerminal) return;
+    const contexts = this.rerankContexts;
+    const model = this.rerankModel;
+    this.rerankContexts = [];
+    this.rerankContextSize = null;
+    this.rerankModel = null;
+    this.rerankModelLoadPromise = null;
+    for (const ctx of contexts) {
+      await ctx.dispose();
+    }
+    if (model) {
+      await model.dispose();
+    }
+  }
+
+  /**
    * Terminate the instance.
    *
    * The terminal transition is synchronous and rejects new sessions and
@@ -2311,6 +2663,7 @@ export class LlamaCpp implements LLM {
     for (const ctx of rerank) {
       await disposeWithTimeout("rerank context", () => ctx.dispose());
     }
+    this.rerankContextSize = null;
 
     if (this.embedModel) {
       await disposeWithTimeout("embedding model", () => this.embedModel!.dispose());
@@ -2365,14 +2718,14 @@ export class SessionReleasedError extends Error {
  * unload while the lease is held.
  */
 class LLMSession implements ILLMSession {
-  private llm: LlamaCpp;
+  private llm: LLM;
   private lifecycle: LlmResourceLifecycle;
   private released = false;
   private abortController: AbortController;
   private maxDurationTimer: ReturnType<typeof setTimeout> | null = null;
   private name: string;
 
-  private constructor(llm: LlamaCpp, lifecycle: LlmResourceLifecycle, options: LLMSessionOptions = {}) {
+  private constructor(llm: LLM, lifecycle: LlmResourceLifecycle, options: LLMSessionOptions = {}) {
     this.llm = llm;
     this.lifecycle = lifecycle;
     this.name = options.name || "unnamed";
@@ -2390,7 +2743,7 @@ class LLMSession implements ILLMSession {
     }
 
     // Set up max duration timer
-    const maxDuration = options.maxDuration ?? 10 * 60 * 1000; // Default 10 minutes
+    const maxDuration = options.maxDuration ?? 60 * 60 * 1000; // Default 60 minutes (generous for SBC batch operations)
     if (maxDuration > 0) {
       this.maxDurationTimer = setTimeout(() => {
         this.abortController.abort(new Error(`Session "${this.name}" exceeded max duration of ${maxDuration}ms`));
@@ -2405,7 +2758,7 @@ class LLMSession implements ILLMSession {
    * Parks while an idle unload is disposing resources, so a lease is only ever
    * granted on a ready instance, and rejects once the instance terminates.
    */
-  static async open(llm: LlamaCpp, options: LLMSessionOptions = {}): Promise<LLMSession> {
+  static async open(llm: LLM, options: LLMSessionOptions = {}): Promise<LLMSession> {
     const lifecycle = lifecycleFor(llm);
     await lifecycle.acquireSessionLease();
     try {
@@ -2482,7 +2835,7 @@ class LLMSession implements ILLMSession {
 
   async expandQuery(
     query: string,
-    options?: { context?: string; includeLexical?: boolean }
+    options?: { context?: string; includeLexical?: boolean; intent?: string }
   ): Promise<Queryable[]> {
     return this.withOperation(() => this.llm.expandQuery(query, options));
   }
@@ -2501,7 +2854,7 @@ class LLMSession implements ILLMSession {
  * callback throws.
  */
 async function runWithSession<T>(
-  llm: LlamaCpp,
+  llm: LLM,
   fn: (session: ILLMSession) => Promise<T>,
   options?: LLMSessionOptions
 ): Promise<T> {
@@ -2531,7 +2884,7 @@ export async function withLLMSession<T>(
   fn: (session: ILLMSession) => Promise<T>,
   options?: LLMSessionOptions
 ): Promise<T> {
-  return runWithSession(getDefaultLlamaCpp(), fn, options);
+  return runWithSession(getDefaultLLM(), fn, options);
 }
 
 /**
@@ -2542,7 +2895,7 @@ export async function withLLMSession<T>(
  * not unload resources while the session is open.
  */
 export async function withLLMSessionForLlm<T>(
-  llm: LlamaCpp,
+  llm: LLM,
   fn: (session: ILLMSession) => Promise<T>,
   options?: LLMSessionOptions
 ): Promise<T> {
@@ -2622,6 +2975,35 @@ export function isDarwinExitGuardInstalled(): boolean {
 // =============================================================================
 
 let defaultLlamaCpp: LlamaCpp | null = null;
+let defaultLLM: LLM | null = null;
+
+/**
+ * Get the default LLM instance.
+ * If a remote server URL is configured (via QMD_REMOTE_URL or setDefaultLLM),
+ * returns a RemoteQMD; otherwise returns the local LlamaCpp instance.
+ */
+export function getDefaultLLM(): LLM {
+  if (defaultLLM) return defaultLLM;
+  // Auto-detect QMD_REMOTE_URL env var as a safety net —
+  // the CLI sets defaultLLM explicitly, but SDK consumers and
+  // internal callers (e.g. chunkDocumentByTokens) may reach here
+  // without the CLI having run setDefaultLLM first.
+  const remoteUrl = process.env.QMD_REMOTE_URL;
+  if (remoteUrl) {
+    const remote: LLM = new RemoteQMD({ serverUrl: remoteUrl });
+    defaultLLM = remote;
+    return remote;
+  }
+  return getDefaultLlamaCpp();
+}
+
+/**
+ * Set a custom default LLM instance (remote or local).
+ * When set, getDefaultLLM() will return this instead of the local LlamaCpp.
+ */
+export function setDefaultLLM(llm: LLM | null): void {
+  defaultLLM = llm as LLM;
+}
 
 /**
  * Get the default LlamaCpp instance (creates one if needed). The LlamaCpp
@@ -2659,6 +3041,10 @@ export function hasDefaultLlamaCpp(): boolean {
  * Call this before process exit to prevent NAPI crashes.
  */
 export async function disposeDefaultLlamaCpp(): Promise<void> {
+  if (defaultLLM) {
+    await defaultLLM.dispose();
+    defaultLLM = null;
+  }
   if (defaultLlamaCpp) {
     await defaultLlamaCpp.dispose();
     defaultLlamaCpp = null;

@@ -73,10 +73,13 @@ import {
   type EmbedProgress,
   type EmbedResult,
   type ChunkStrategy,
+  DEFAULT_EMBED_MODEL,
 } from "./store.js";
 import {
   LlamaCpp,
   withLLMSessionForLlm,
+  getDefaultLLM,
+  type LLM,
 } from "./llm.js";
 export { RemoteEmbedder } from "./remote-embed.js";
 export type { RemoteEmbedOptions } from "./remote-embed.js";
@@ -329,7 +332,8 @@ export interface StoreOptions {
  * context management, and indexing operations.
  *
  * All methods are async. The store manages its own LlamaCpp instance
- * (lazy-loaded, auto-unloaded after inactivity) — no global singletons.
+ * (lazy-loaded, auto-unloaded after inactivity). With QMD_REMOTE_URL set, it
+ * shares the process's RemoteQMD client for that `qmd serve` and loads no models.
  */
 export interface QMDStore {
   /**
@@ -692,9 +696,11 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
   // an invalid selection fails without creating a database.
   const configuredConfig: CollectionConfig | undefined = configScope?.load();
 
-  // Create a per-store LlamaCpp instance — lazy-loads models on first use,
-  // auto-unloads after 5 min inactivity to free VRAM.
-  const llm = new LlamaCpp({
+  // Without QMD_REMOTE_URL, each store owns a LlamaCpp that lazy-loads models
+  // on first use and unloads them after 5 min inactivity to free VRAM. With it,
+  // stores share the process's RemoteQMD client, so `qmd serve` holds the only
+  // copy of the models.
+  const llm: LLM = process.env.QMD_REMOTE_URL ? getDefaultLLM() : new LlamaCpp({
     embedModel: configuredConfig?.models?.embed,
     embedOptions: configuredConfig?.models?.embedOptions,
     generateModel: configuredConfig?.models?.generate,
@@ -811,8 +817,9 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
     }),
     searchVector: (q, opts) => admit("searchVector", async () => {
       const filter = opts?.filter === undefined ? undefined : parseMetadataFilter(opts.filter);
+      await llm.ready?.();
       return withLLMSessionForLlm(llm, session =>
-        internal.searchVec(q, llm.embedModelName, opts?.limit, opts?.collection, session, undefined, filter),
+        internal.searchVec(q, llm.embedModelName ?? DEFAULT_EMBED_MODEL, opts?.limit, opts?.collection, session, undefined, filter),
         { signal: opts?.signal, name: "searchVector" });
     }),
     expandQuery: (q) => admit("expandQuery", async () => internal.expandQuery(q)),
