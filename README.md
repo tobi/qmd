@@ -110,11 +110,23 @@ Although the tool works perfectly fine when you just tell your agent to use it o
 }
 ```
 
-**Claude Code** — Install the plugin (recommended):
+**Agent skills marketplace** — Primary catalog is
+[`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json). It
+installs the `qmd` plugin (skills under `skills/`, plus the bundled MCP server
+in [`.mcp.json`](.mcp.json)). Claude Code and Codex manifests are included for
+those clients but are not required for agents that read the generic catalog.
 
 ```bash
+# Any agent that consumes .agents/plugins/marketplace.json:
+# add the tobi/qmd marketplace, then install qmd@qmd
+
+# Claude Code
 claude plugin marketplace add tobi/qmd
 claude plugin install qmd@qmd
+
+# Codex
+codex plugin marketplace add tobi/qmd
+codex plugin add qmd@qmd
 ```
 
 Or configure MCP manually in `~/.claude/settings.json`:

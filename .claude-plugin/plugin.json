@@ -1,0 +1,22 @@
+{
+  "name": "qmd",
+  "version": "2.9.0",
+  "description": "Search and retrieve documents from local markdown knowledge bases with BM25, vector search, and on-device reranking.",
+  "author": {
+    "name": "tobi",
+    "email": "tobi@lutke.com"
+  },
+  "homepage": "https://github.com/tobi/qmd",
+  "repository": "https://github.com/tobi/qmd",
+  "license": "MIT",
+  "keywords": [
+    "markdown",
+    "search",
+    "qmd",
+    "rag",
+    "mcp",
+    "bm25",
+    "embeddings",
+    "agent-skills"
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json.schemastore.org/codex-plugin.json",
+  "name": "qmd",
+  "version": "2.9.0",
+  "description": "Search and retrieve documents from local markdown knowledge bases with BM25, vector search, and on-device reranking.",
+  "author": {
+    "name": "tobi",
+    "email": "tobi@lutke.com",
+    "url": "https://github.com/tobi"
+  },
+  "homepage": "https://github.com/tobi/qmd",
+  "repository": "https://github.com/tobi/qmd",
+  "license": "MIT",
+  "keywords": [
+    "markdown",
+    "search",
+    "qmd",
+    "rag",
+    "mcp",
+    "bm25",
+    "embeddings",
+    "semantic-search",
+    "agent-skills"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "QMD",
+    "shortDescription": "On-device hybrid search for markdown knowledge bases",
+    "longDescription": "QMD (Query Markup Documents) indexes local markdown notes, docs, wikis, and transcripts, then searches them with BM25, vector similarity, and optional LLM reranking — all on-device. Skills teach agents to craft structured queries (intent/lex/vec/hyde), retrieve by docid with line ranges, filter on frontmatter metadata, run the bundled MCP server, and cut releases without mutating indexes casually.",
+    "developerName": "tobi",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "logo": "./.codex-plugin/assets/logo.png",
+    "websiteURL": "https://github.com/tobi/qmd",
+    "defaultPrompt": [
+      "Search my indexed notes for the concept about metrics as instruments",
+      "Set up QMD MCP and query my docs collection",
+      "Diagnose why qmd query is failing with qmd doctor"
+    ]
+  }
+}
