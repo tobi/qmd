@@ -20,6 +20,7 @@
 
 import { describe, test, expect, afterEach } from "vitest";
 import {
+  DEFAULT_RERANK_MODEL_URI,
   LlamaCpp,
   withLLMSession,
   withLLMSessionForLlm,
@@ -32,8 +33,10 @@ type FakeEmbedContext = {
 };
 
 type LlmInternals = {
+  _ciMode: boolean;
   embedContexts: FakeEmbedContext[];
   embedModel: unknown;
+  rerankModel: unknown;
   remoteEmbedder: unknown;
   jevReranker: unknown;
   touchActivity: () => void;
@@ -51,9 +54,11 @@ type LlmInternals = {
 function hasLlmTestSeam(value: unknown): value is LlmInternals {
   if (typeof value !== "object" || value === null) return false;
   return (
+    "_ciMode" in value &&
     "embedContexts" in value &&
     Array.isArray(value.embedContexts) &&
     "embedModel" in value &&
+    "rerankModel" in value &&
     "remoteEmbedder" in value &&
     "jevReranker" in value &&
     "touchActivity" in value &&
@@ -70,7 +75,7 @@ function hasLlmTestSeam(value: unknown): value is LlmInternals {
 function internals(llm: LlamaCpp): LlmInternals {
   if (!hasLlmTestSeam(llm)) {
     throw new Error(
-      "LlamaCpp test seam is missing: expected embedContexts/embedModel/remoteEmbedder/jevReranker fields and touchActivity/handleInactivityTimeout/computeParallelism/threadsPerContext methods (see src/llm.ts)",
+      "LlamaCpp test seam is missing: expected _ciMode/embedContexts/embedModel/rerankModel/remoteEmbedder/jevReranker fields and touchActivity/handleInactivityTimeout/computeParallelism/threadsPerContext methods (see src/llm.ts)",
     );
   }
   return llm;
@@ -179,6 +184,37 @@ describe("LlamaCpp embedding batches", () => {
       expect(result?.embedding).toEqual([input.length]);
       expect(contextOptions).toEqual(
         Array.from({ length: 2 }, () => ({ contextSize: expectedSize, batchSize: expectedSize, threads: 4 })),
+      );
+    } finally {
+      await llm.dispose();
+    }
+  });
+});
+
+describe("LlamaCpp rerank batches", () => {
+  test("gives every ranking context a 1024-token batch, capped at the context size", async () => {
+    const configuredSize = Number.parseInt(process.env.QMD_RERANK_CONTEXT_SIZE ?? "", 10);
+    const contextSize = configuredSize > 0 ? configuredSize : 4096;
+    const llm = new LlamaCpp({ inactivityTimeoutMs: 0, rerankModel: DEFAULT_RERANK_MODEL_URI });
+    const state = internals(llm);
+    const contextOptions: Array<{ contextSize: number; batchSize?: number; threads?: number }> = [];
+    state._ciMode = false;
+    state.rerankModel = {
+      tokenize: (text: string) => Array.from({ length: text.length }, () => 1),
+      detokenize: (tokens: readonly number[]) => "x".repeat(tokens.length),
+      createRankingContext: async (options: { contextSize: number; batchSize?: number; threads?: number }) => {
+        contextOptions.push(options);
+        return { rankAll: async (_query: string, docs: string[]) => docs.map(() => 0.25), dispose: async () => {} };
+      },
+      dispose: async () => {},
+    };
+    state.computeParallelism = async () => 2;
+    state.threadsPerContext = async () => 4;
+
+    try {
+      await llm.rerank("query", [{ file: "a.md", text: "document" }]);
+      expect(contextOptions).toEqual(
+        Array.from({ length: 2 }, () => ({ contextSize, batchSize: Math.min(1024, contextSize), threads: 4 })),
       );
     } finally {
       await llm.dispose();

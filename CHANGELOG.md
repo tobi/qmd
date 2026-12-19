@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Rerank in 1024-token batches instead of node-llama-cpp's 512-token default, which split a typical chunk into two or three evaluations. Reranking 40 typical chunks on CUDA takes about 16% less time, and each ranking context uses about 30 MB more VRAM.
+
 ### Fixed
 
 - Open an already-initialized store without taking the write lock, so read-only commands (`status`, `search`, `get`, `query`) and MCP startup no longer wait out `busy_timeout` and fail while `qmd update` or `qmd embed` is writing (#1133).
