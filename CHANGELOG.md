@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- SDK `getHealthSnapshot()` and MCP `status` expose versioned, read-only health metadata bound to the active store, current configuration, and embedding model. The catalog includes empty collections; pending counts are bound to the model they describe. Remote embedding and reranking providers do not advertise an affirmative binding in version 1.
+
 ### Fixed
 
 - Open an already-initialized store without taking the write lock, so read-only commands (`status`, `search`, `get`, `query`) and MCP startup no longer wait out `busy_timeout` and fail while `qmd update` or `qmd embed` is writing (#1133).
