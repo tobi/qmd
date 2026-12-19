@@ -460,6 +460,8 @@ export interface QMDStore {
   embed(options?: {
     signal?: AbortSignal;
     force?: boolean;
+    /** Retain and resume only identical interrupted embedding plans. Default: false. */
+    resume?: boolean;
     model?: string;
     /** Restrict embedding to documents in one collection. */
     collection?: string;
@@ -956,6 +958,7 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
     embed: (embedOpts) => admit("embed", async () => generateEmbeddings(internal, {
       signal: embedOpts?.signal,
       force: embedOpts?.force,
+      resume: embedOpts?.resume,
       model: embedOpts?.model,
       collection: embedOpts?.collection,
       maxDocsPerBatch: embedOpts?.maxDocsPerBatch,
