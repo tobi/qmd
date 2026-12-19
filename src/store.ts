@@ -3913,6 +3913,29 @@ export function optimizeDocumentsFts(db: Database): void {
   }
 }
 
+/**
+ * Cleanup vacuums only when at least this share of the database's pages is on
+ * the freelist. VACUUM rewrites every page, through the WAL in WAL mode;
+ * SQLite reuses free pages for later writes without it.
+ */
+export const VACUUM_MIN_FREE_RATIO = 0.1;
+
+export type DatabasePages = {
+  pageCount: number;
+  freePages: number;
+};
+
+/** Total and free (freelist) pages, read in one statement so both come from one snapshot. */
+function databasePages(db: Database): DatabasePages {
+  return db.prepare(
+    `SELECT p.page_count AS pageCount, f.freelist_count AS freePages FROM pragma_page_count() AS p, pragma_freelist_count() AS f`
+  ).get() as DatabasePages;
+}
+
+function vacuumWanted(pages: DatabasePages): boolean {
+  return pages.freePages / pages.pageCount >= VACUUM_MIN_FREE_RATIO;
+}
+
 export type CleanupStats = {
   cacheCount: number;
   orphanedVectors: number;
@@ -3922,6 +3945,10 @@ export type CleanupStats = {
   vectorLayout: VectorTableLayout | null;
   /** True when the vector table was repacked (or, in a preview, would be). */
   vectorsRepacked: boolean;
+  /** Pages before the VACUUM decision; in a preview, before anything is removed. */
+  pages: DatabasePages;
+  /** True when VACUUM ran (in a preview, when the pages free now already reach the threshold). */
+  vacuumed: boolean;
 };
 
 /** Counts what `runCleanup` would remove, including content only held by inactive docs. */
@@ -3931,33 +3958,39 @@ export function previewCleanup(db: Database): CleanupStats {
   const inactiveDocs = (db.prepare(`SELECT COUNT(*) as c FROM documents WHERE active = 0`).get() as { c: number }).c;
   const orphanedContent = countOrphanedContent(db);
   const plan = vectorRepackPlan(db, true);
-  return { cacheCount, orphanedVectors, inactiveDocs, orphanedContent, vectorLayout: plan?.layout ?? null, vectorsRepacked: repackWanted(plan) };
+  const pages = databasePages(db);
+  return { cacheCount, orphanedVectors, inactiveDocs, orphanedContent, vectorLayout: plan?.layout ?? null, vectorsRepacked: repackWanted(plan), pages, vacuumed: vacuumWanted(pages) };
 }
 
-export type CleanupHooks = {
+export type CleanupOptions = {
   /** Called with the layout right before a vector repack starts. */
   onVectorRepack?: (layout: VectorTableLayout) => void;
+  /** VACUUM even when less than VACUUM_MIN_FREE_RATIO of the file is free. */
+  forceVacuum?: boolean;
 };
 
 /**
  * Full `qmd cleanup` sequence: drop cache, orphaned vectors, repack the vector
  * table when its chunks are mostly holes, inactive document rows, then the
- * content those rows were pinning, compact FTS5, vacuum.
+ * content those rows were pinning, compact FTS5, and vacuum when enough of the
+ * file is free afterwards (or `forceVacuum`).
  */
-export function runCleanup(db: Database, hooks: CleanupHooks = {}): CleanupStats {
+export function runCleanup(db: Database, options: CleanupOptions = {}): CleanupStats {
   const cacheCount = deleteLLMCache(db);
   const orphanedVectors = cleanupOrphanedVectors(db);
   const plan = vectorRepackPlan(db);
   const vectorsRepacked = repackWanted(plan);
   if (vectorsRepacked) {
-    hooks.onVectorRepack?.(plan.layout);
+    options.onVectorRepack?.(plan.layout);
     repackVectors(db);
   }
   const inactiveDocs = deleteInactiveDocuments(db);
   const orphanedContent = cleanupOrphanedContent(db);
   optimizeDocumentsFts(db);
-  vacuumDatabase(db);
-  return { cacheCount, orphanedVectors, inactiveDocs, orphanedContent, vectorLayout: plan?.layout ?? null, vectorsRepacked };
+  const pages = databasePages(db);
+  const vacuumed = options.forceVacuum === true || vacuumWanted(pages);
+  if (vacuumed) vacuumDatabase(db);
+  return { cacheCount, orphanedVectors, inactiveDocs, orphanedContent, vectorLayout: plan?.layout ?? null, vectorsRepacked, pages, vacuumed };
 }
 
 // =============================================================================
