@@ -6,6 +6,10 @@
 
 - Open an already-initialized store without taking the write lock, so read-only commands (`status`, `search`, `get`, `query`) and MCP startup no longer wait out `busy_timeout` and fail while `qmd update` or `qmd embed` is writing (#1133).
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
+- Stop a command processor's child process when its signal aborts. The abort
+  handler was never registered, so cancelling an SDK `update({ signal })`
+  returned at once but left the command running, side effects included, until
+  its own `timeoutMs` (10 seconds by default).
 
 ## [2.9.0] - 2026-11-17
 

@@ -260,6 +260,31 @@ function cli(root: string, args: string[]) {
   });
 }
 
+test("aborting the caller's signal stops a running command processor", async () => {
+  const f = fixture();
+  const marker = join(f.root, "still-running");
+  const input: ProcessorInput = { version: 1, collection: "docs", relativePath: "slow.json", hash: "synthetic", modifiedAt: "2025-01-01T00:00:00Z", bytes: new Uint8Array() };
+  // A child that survives the abort writes the marker well after it.
+  const source = `setTimeout(()=>require('fs').writeFileSync(${JSON.stringify(marker)},'x'),1500);setInterval(()=>{},1000)`;
+  const processor = createCommandProcessor({ command: [process.execPath, "-e", source], version: "v1", timeoutMs: 10000 }, { cwd: f.docs });
+  try {
+    const controller = new AbortController();
+    const direct = processor.process(input, controller.signal);
+    setTimeout(() => controller.abort(), 100);
+    await expect(direct).rejects.toMatchObject({ code: "PROCESSOR_ABORTED" });
+
+    const outer = new AbortController();
+    const executed = executeProcessor(processor, input, outer.signal);
+    setTimeout(() => outer.abort(), 100);
+    await expect(executed).rejects.toMatchObject({ code: "PROCESSOR_ABORTED" });
+
+    await new Promise(resolve => setTimeout(resolve, 2500));
+    expect(existsSync(marker)).toBe(false);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("CLI command processing is gated on both scan paths; approval changes re-arm trust and generated Markdown is searchable", async () => {
   const f = fixture();
   mkdirSync(join(f.root, ".qmd"));
