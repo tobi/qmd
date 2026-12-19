@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Replace the position-aware RRF/reranker score blend with normalized rank fusion (`1/(60 + rrfRank) + 1/(60 + rerankRank)`) in `hybridQuery` and `structuredSearch`. Remove `HybridQueryExplain.rrf.weight` and add `HybridQueryExplain.rerankRank`.
+
 ### Fixed
 
 - Open an already-initialized store without taking the write lock, so read-only commands (`status`, `search`, `get`, `query`) and MCP startup no longer wait out `busy_timeout` and fail while `qmd update` or `qmd embed` is writing (#1133).
