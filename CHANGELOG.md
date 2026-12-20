@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Remote reranking through a Cohere/Jina-style `/rerank` endpoint (`rerankOptions.api: rerank`, optional `scoreScale: logit` for raw scores such as llama.cpp rerankers), so a self-hosted reranker can replace the local GGUF.
+
 ### Fixed
 
 - Open an already-initialized store without taking the write lock, so read-only commands (`status`, `search`, `get`, `query`) and MCP startup no longer wait out `busy_timeout` and fail while `qmd update` or `qmd embed` is writing (#1133).

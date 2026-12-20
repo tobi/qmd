@@ -902,7 +902,7 @@ collections:
 | `editor_uri` (alias `editor_uri_template`) | top-level | Hyperlink template for clickable result paths; `QMD_EDITOR_URI` overrides. |
 | `models.embed` / `.rerank` / `.generate` | top-level | GGUF URIs overriding the built-in defaults per role. `embed` also accepts one HTTP API-base URI with `#model-id`; see [Remote Embeddings](#remote-embeddings). `rerank` also accepts `typesafe:<model>`; see [TypeSafe System One](#remote-reranking-with-typesafe-system-one). |
 | `models.embedOptions` | top-level | Remote-only `dimensions`, `revision`, and `apiKeyEnv` (environment variable name, never a key). |
-| `models.rerankOptions` | top-level | TypeSafe-only `revision` and `apiKeyEnv` (default variable name `TYPESAFE_API_KEY`). |
+| `models.rerankOptions` | top-level | Remote-only `revision`, `apiKeyEnv` (default variable name `TYPESAFE_API_KEY` for `typesafe:`), decision-endpoint `style` and `api`, and for `api: rerank` the `scoreScale`. |
 | `collections.<name>.path` | per-collection | Absolute directory to index. |
 | `collections.<name>.pattern` | per-collection | Glob mask. Set via `qmd collection add --mask`. Default `**/*.md`. Comma-separated lists and brace groups (`{a,b}`) are a union of patterns. |
 | `collections.<name>.ignore` | per-collection | Glob patterns excluded from indexing — useful to stop nested collections double-indexing. **YAML-only — no CLI command sets this.** Additive with QMD's built-in exclusions (`node_modules`, `.git`, `.cache`, `vendor`, `dist`, `build`), which you cannot un-ignore. |
@@ -1784,6 +1784,29 @@ report configured remote reranking, not a verified working service, without prob
 or local reranker downloads. `pull` skips this role but still downloads selected
 local models. Remote rerank selection alone does not skip local embedding device
 checks. Free-text query expansion remains local unless bypassed with typed queries.
+
+### Remote reranking with a `/rerank` endpoint
+
+Any server that implements the Cohere/Jina-style `POST /rerank` (llama.cpp
+`llama-server --reranking`, llama-swap, Infinity, vLLM, Jina, Cohere) can rerank
+instead of the local GGUF. Select it with an API base and `rerankOptions.api: rerank`:
+
+```yaml
+models:
+  rerank: "http://localhost:8080/v1#bge-reranker-v2-m3"
+  rerankOptions:
+    api: rerank
+    scoreScale: logit        # "probability" (default): scores already in 0..1; "logit": raw scores, mapped through the logistic function
+    apiKeyEnv: RERANK_KEY    # optional variable NAME; keyless without it
+```
+
+QMD sends one request per call: `model`, `query`, `documents` (`title\ntext` when
+a title exists) and `top_n`. The response must hold exactly one
+`{ index, relevance_score }` per document; missing, duplicate or out-of-range
+entries fail the call. A base URL gets `/rerank` appended; a URL already ending in
+`/rerank` is used as given. The same limits as other remote reranking apply
+(64 documents, 2 MiB, 30 seconds, no partial scores). `scoreScale` is only valid
+with `api: rerank`, and the opaque rerank identity includes it.
 
 ### Qwen3 (Query Expansion)
 

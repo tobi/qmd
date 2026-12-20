@@ -366,3 +366,61 @@ test("external http[s] decision endpoints default to keyless batch noul and supp
   expect(() => new JevReranker(`${base}#m`, { style: "invalid" as never })).toThrow("Invalid TypeSafe rerank options");
   expect(() => new JevReranker(`${base}#m`, { api: "invalid" as never })).toThrow("Invalid TypeSafe rerank options");
 });
+
+test("api rerank posts one Cohere/Jina-style /rerank request and maps probability or logit scores to 0..1", async () => {
+  const seen: Array<{ path: string; auth?: string; body: Record<string, unknown> }> = [];
+  let scores: number[] = [0.2, 0.9];
+  let malformed: unknown;
+  const server = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    seen.push({ path: request.url ?? "", auth: request.headers.authorization, body: JSON.parse(Buffer.concat(chunks).toString()) });
+    response.setHeader("Content-Type", "application/json");
+    // Servers return results sorted by score, not by input order.
+    response.end(JSON.stringify(malformed ?? { results: scores.map((s, index) => ({ index, relevance_score: s })).sort((a, b) => b.relevance_score - a.relevance_score) }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("No loopback port");
+  const base = `http://127.0.0.1:${address.port}/v1`;
+  cleanup.push(async () => { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); });
+  const docs = [
+    { file: "a.md", title: "Garden", text: "Carrots and soil." },
+    { file: "b.md", text: "Distant nebula and galaxies." },
+  ];
+
+  // Probability scale (default): keyless, base URL gets /rerank, scores are used as they are.
+  const client = new JevReranker(`${base}#my-reranker`, { api: "rerank" });
+  expect(client.modelName).toMatch(/^remote-decision:[0-9a-f]{64}$/);
+  const res = await client.rerank("nebula", docs);
+  expect(seen).toHaveLength(1);
+  expect(seen[0]!.path).toBe("/v1/rerank");
+  expect(seen[0]!.auth).toBeUndefined();
+  expect(seen[0]!.body).toEqual({ model: "my-reranker", query: "nebula", documents: ["Garden\nCarrots and soil.", "Distant nebula and galaxies."], top_n: 2 });
+  expect(res.results).toEqual([{ file: "b.md", index: 1, score: 0.9 }, { file: "a.md", index: 0, score: 0.2 }]);
+
+  // Explicit /rerank route is not suffixed twice; logit scale maps raw scores through the logistic function.
+  scores = [-11, 4];
+  const logit = new JevReranker(`${base}/rerank#my-reranker`, { api: "rerank", scoreScale: "logit" });
+  expect(logit.modelName).not.toBe(client.modelName);
+  const logitRes = await logit.rerank("nebula", docs);
+  expect(seen[1]!.path).toBe("/v1/rerank");
+  expect(logitRes.results.map(r => r.file)).toEqual(["b.md", "a.md"]);
+  expect(logitRes.results[0]!.score).toBeCloseTo(1 / (1 + Math.exp(-4)), 10);
+  expect(logitRes.results[1]!.score).toBeGreaterThan(0);
+
+  // Out-of-range probability, missing, duplicate or extra results are fixed errors.
+  scores = [0.2, 3];
+  await expect(client.rerank("nebula", docs)).rejects.toThrow("Invalid TypeSafe rerank response");
+  for (const bad of [{ results: [{ index: 0, relevance_score: 0.5 }] },
+    { results: [{ index: 0, relevance_score: 0.5 }, { index: 0, relevance_score: 0.4 }] },
+    { results: [{ index: 0, relevance_score: 0.5 }, { index: 2, relevance_score: 0.4 }] }, {}]) {
+    malformed = bad;
+    await expect(client.rerank("nebula", docs)).rejects.toThrow("Invalid TypeSafe rerank response");
+  }
+
+  // scoreScale is only valid for api "rerank".
+  expect(() => new JevReranker(`${base}#m`, { scoreScale: "logit" })).toThrow();
+  expect(() => new JevReranker(`${base}#m`, { api: "rerank", scoreScale: "other" as never })).toThrow();
+});

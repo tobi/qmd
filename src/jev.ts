@@ -1,4 +1,4 @@
-/** Remote decision-model reranking (TypeSafe System One, custom /v1/decisions endpoints, OpenAI Decisions). */
+/** Remote reranking (TypeSafe System One, custom /v1/decisions endpoints, OpenAI Decisions, Cohere/Jina-style /v1/rerank). */
 import { createHash } from "node:crypto";
 import type { RerankDocument, RerankResult } from "./llm.js";
 import { postModelJson } from "./remote-http.js";
@@ -12,7 +12,8 @@ const MAX_INPUT_BYTES = 2 * 1024 * 1024;
 const BATCH_MAX_DOCS = 30;
 
 export type DecisionRerankStyle = "pair" | "batch" | "choice";
-export type DecisionRerankApi = "system-one" | "openai-decisions";
+export type DecisionRerankApi = "system-one" | "openai-decisions" | "rerank";
+export type RerankScoreScale = "probability" | "logit";
 
 export type JevRerankOptions = {
   revision?: string;
@@ -22,6 +23,11 @@ export type JevRerankOptions = {
   style?: DecisionRerankStyle;
   /** Wire protocol: system-one (noul/choice map; default) or openai-decisions (predicate/choice array). */
   api?: DecisionRerankApi;
+  /**
+   * api "rerank" only: what `relevance_score` means. "probability" (default, Cohere/Jina) is already in 0..1;
+   * "logit" (llama.cpp rerankers such as bge-reranker) is raw and is mapped through the logistic function.
+   */
+  scoreScale?: RerankScoreScale;
 };
 
 export function isJevModel(uri: string): boolean {
@@ -42,7 +48,7 @@ export type ParsedDecisionModel = Readonly<{
   isTypeSafe: boolean;
 }>;
 
-export function parseDecisionModelUri(uri: string): ParsedDecisionModel {
+export function parseDecisionModelUri(uri: string, api?: DecisionRerankApi): ParsedDecisionModel {
   if (typeof uri !== "string") {
     throw new Error("Invalid TypeSafe rerank model (expected typesafe:model or http[s]://endpoint#model)");
   }
@@ -64,10 +70,12 @@ export function parseDecisionModelUri(uri: string): ParsedDecisionModel {
     if (!validIdentity(modelId)) throw new Error();
     url.hash = "";
     const rawHref = url.href.replace(/\/+$/, "");
-    // Accept either a full route (/v1/decisions, /v1/systemone, /decision) or an API base (/v1 -> /v1/decisions).
-    const endpoint = /\/(?:decisions|systemone|decision|run)$/i.test(url.pathname.replace(/\/+$/, ""))
-      ? rawHref
-      : `${rawHref}/decisions`;
+    // Accept either a full route (/v1/decisions, /v1/systemone, /decision, /v1/rerank) or an API base (/v1 -> /v1/decisions,
+    // or /v1/rerank for api "rerank").
+    const path = url.pathname.replace(/\/+$/, "");
+    const endpoint = api === "rerank"
+      ? (/\/rerank$/i.test(path) ? rawHref : `${rawHref}/rerank`)
+      : /\/(?:decisions|systemone|decision|run)$/i.test(path) ? rawHref : `${rawHref}/decisions`;
     return Object.freeze({ endpoint, modelId, isTypeSafe: false });
   } catch {
     throw new Error("Invalid remote rerank URI (expected typesafe:model or http[s]://endpoint#model without credentials or query)");
@@ -79,15 +87,18 @@ export function parseJevModel(uri: string): string {
 }
 
 const VALID_STYLES = new Set<string>(["pair", "batch", "choice"]);
-const VALID_APIS = new Set<string>(["system-one", "openai-decisions"]);
+const VALID_APIS = new Set<string>(["system-one", "openai-decisions", "rerank"]);
+const VALID_SCALES = new Set<string>(["probability", "logit"]);
 
 export function copyJevRerankOptions(options: JevRerankOptions): Readonly<JevRerankOptions> {
   if (!options || typeof options !== "object" || Array.isArray(options)
-    || Object.keys(options).some(key => !["revision", "apiKeyEnv", "style", "api"].includes(key))
+    || Object.keys(options).some(key => !["revision", "apiKeyEnv", "style", "api", "scoreScale"].includes(key))
     || (options.revision !== undefined && !validIdentity(options.revision))
     || (options.apiKeyEnv !== undefined && (typeof options.apiKeyEnv !== "string" || !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(options.apiKeyEnv)))
     || (options.style !== undefined && (typeof options.style !== "string" || !VALID_STYLES.has(options.style)))
-    || (options.api !== undefined && (typeof options.api !== "string" || !VALID_APIS.has(options.api)))) {
+    || (options.api !== undefined && (typeof options.api !== "string" || !VALID_APIS.has(options.api)))
+    || (options.scoreScale !== undefined && (typeof options.scoreScale !== "string" || !VALID_SCALES.has(options.scoreScale)
+      || options.api !== "rerank"))) {
     throw new Error("Invalid TypeSafe rerank options");
   }
   return Object.freeze({
@@ -95,6 +106,7 @@ export function copyJevRerankOptions(options: JevRerankOptions): Readonly<JevRer
     apiKeyEnv: options.apiKeyEnv,
     ...(options.style !== undefined ? { style: options.style } : {}),
     ...(options.api !== undefined ? { api: options.api } : {}),
+    ...(options.scoreScale !== undefined ? { scoreScale: options.scoreScale } : {}),
   });
 }
 
@@ -126,6 +138,27 @@ function extractAnswer(body: Record<string, unknown>, id: string): Record<string
     return record(entry) ? entry : undefined;
   }
   return undefined;
+}
+
+/** Cohere/Jina-style response: { results: [{ index, relevance_score }] }, one entry per document. */
+function extractRerankScores(body: unknown, count: number, scale: RerankScoreScale): number[] {
+  if (!record(body) || !Array.isArray(body.results) || body.results.length !== count) {
+    throw new Error("Invalid TypeSafe rerank response");
+  }
+  const scores = new Array<number>(count);
+  const seen = new Set<number>();
+  for (const item of body.results) {
+    const raw = record(item) ? item.relevance_score : undefined;
+    if (!record(item) || !Number.isInteger(item.index) || (item.index as number) < 0 || (item.index as number) >= count
+      || seen.has(item.index as number) || typeof raw !== "number" || !Number.isFinite(raw)) {
+      throw new Error("Invalid TypeSafe rerank response");
+    }
+    const score = scale === "logit" ? 1 / (1 + Math.exp(-raw)) : raw;
+    if (!validProb(score)) throw new Error("Invalid TypeSafe rerank response");
+    seen.add(item.index as number);
+    scores[item.index as number] = score;
+  }
+  return scores;
 }
 
 function extractBoolProb(body: unknown, model: string, id: string, api: DecisionRerankApi): number {
@@ -177,16 +210,18 @@ export class JevReranker {
   readonly modelName: string;
 
   constructor(uri: string, options: JevRerankOptions = {}) {
-    this.target = parseDecisionModelUri(uri);
-    this.model = this.target.modelId;
     this.options = copyJevRerankOptions(options);
+    this.target = parseDecisionModelUri(uri, this.options.api);
+    this.model = this.target.modelId;
     this.style = this.options.style ?? (this.target.isTypeSafe ? "pair" : "batch");
     this.api = this.options.api ?? "system-one";
     this.apiKeyEnv = this.options.apiKeyEnv ?? (this.target.isTypeSafe ? "TYPESAFE_API_KEY" : undefined);
 
     // Keep exact legacy cache identity hash for default typesafe: pair/system-one.
     const isLegacyTypeSafe = this.target.isTypeSafe && this.style === "pair" && this.api === "system-one";
-    const identity = isLegacyTypeSafe
+    const identity = this.api === "rerank"
+      ? JSON.stringify([this.target.endpoint, this.model, this.options.revision ?? "", "rerank", this.options.scoreScale ?? "probability"])
+      : isLegacyTypeSafe
       ? JSON.stringify([JEV_ENDPOINT, this.model, this.options.revision ?? "", "independent-document-noul/v1", INSTRUCTIONS])
       : JSON.stringify([this.target.endpoint, this.model, this.options.revision ?? "", this.api, this.style, INSTRUCTIONS]);
     const prefix = this.target.isTypeSafe ? "remote-typesafe" : "remote-decision";
@@ -317,7 +352,21 @@ export class JevReranker {
 
     try {
       let scores: number[];
-      if (this.style === "choice") {
+      if (this.api === "rerank") {
+        // One request for all documents: the endpoint scores each document independently of the others.
+        const payload = {
+          model: this.model,
+          query,
+          documents: docs.map(doc => doc.title ? `${doc.title}\n${doc.text}` : doc.text),
+          top_n: docs.length,
+        };
+        if (Buffer.byteLength(JSON.stringify(payload), "utf8") > MAX_INPUT_BYTES) {
+          throw new Error("TypeSafe rerank inputs exceed byte limit");
+        }
+        const body = await postModelJson(this.target.endpoint, payload, this.apiKeyEnv, signal);
+        signal.throwIfAborted();
+        scores = extractRerankScores(body, docs.length, this.options.scoreScale ?? "probability");
+      } else if (this.style === "choice") {
         if (docs.length === 1) {
           scores = [1];
         } else {
