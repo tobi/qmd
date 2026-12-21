@@ -446,6 +446,42 @@ describe("Path fidelity — separator collisions (#717)", () => {
     store.close();
   });
 
+  test("findDocument matches a path typed in a different Unicode normalization form", async () => {
+    const dbPath = join(testDir, "nfd-get.sqlite");
+    const store = createStore(dbPath);
+    const now = new Date().toISOString();
+    // macOS reports many non-ASCII filenames in decomposed form (NFD); a path
+    // typed or pasted by the user is usually composed (NFC).
+    const nfdName = "운동/발리-바디프로젝트.md".normalize("NFD");
+    const nfcName = "회의/café notes.md".normalize("NFC");
+    for (const [name, content] of [[nfdName, "# NFD\n\nstored decomposed\n"], [nfcName, "# NFC\n\nstored composed\n"]] as const) {
+      const hash = await hashContent(content);
+      insertContent(store.db, hash, content, now);
+      insertDocument(store.db, "unicode", name, name, hash, now, now);
+    }
+
+    for (const query of [
+      "unicode/운동/발리-바디프로젝트.md".normalize("NFC"),
+      "qmd://unicode/운동/발리-바디프로젝트.md".normalize("NFC"),
+      "운동/발리-바디프로젝트.md".normalize("NFC"),
+    ]) {
+      const doc = findDocument(store.db, query, { includeBody: true });
+      expect("error" in doc).toBe(false);
+      if (!("error" in doc)) {
+        expect(doc.displayPath).toBe(`unicode/${nfdName}`);
+        expect(doc.body).toContain("stored decomposed");
+      }
+    }
+
+    const composed = findDocument(store.db, "qmd://unicode/회의/café notes.md".normalize("NFD"), { includeBody: true });
+    expect("error" in composed).toBe(false);
+    if (!("error" in composed)) {
+      expect(composed.displayPath).toBe(`unicode/${nfcName}`);
+      expect(composed.body).toContain("stored composed");
+    }
+    store.close();
+  });
+
   test("a fresh index keeps every file whose name differs only by separators", async () => {
     const { collectionDir, dbPath, configDir } = await createCollectionWith("collide-fresh", twins);
 

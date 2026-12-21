@@ -6290,6 +6290,43 @@ export function findDocument(db: Database, filename: string, options: { includeB
     ${bodyCol}
   `;
 
+  // Paths are stored as the filesystem reports them. macOS often reports
+  // decomposed (NFD) names, e.g. Korean or accented filenames created by
+  // Finder or synced from iCloud, while typed or pasted input is usually
+  // composed (NFC). Retry with the other normalization forms before giving up.
+  let doc: DbDocRow | null = null;
+  for (const candidate of new Set([filepath, filepath.normalize("NFC"), filepath.normalize("NFD")])) {
+    doc = lookupDocumentRow(db, candidate, selectCols);
+    if (doc) break;
+  }
+
+  if (!doc) {
+    const ignored = getIgnoredLookupMatch(db, filepath);
+    if (ignored) return ignored;
+
+    const similar = findSimilarFiles(db, filepath, 5, 5);
+    return { error: "not_found", query: filename, similarFiles: similar };
+  }
+
+  // Get context using virtual path
+  const virtualPath = doc.virtual_path || `qmd://${doc.collection}/${doc.display_path}`;
+  const context = getContextForFile(db, virtualPath);
+
+  return {
+    filepath: virtualPath,
+    displayPath: doc.display_path,
+    title: doc.title,
+    context,
+    hash: doc.hash,
+    docid: getDocid(doc.hash),
+    collectionName: doc.collection,
+    modifiedAt: doc.modified_at,
+    bodyLength: doc.body_length,
+    ...(options.includeBody && doc.body !== undefined && { body: doc.body }),
+  };
+}
+
+function lookupDocumentRow(db: Database, filepath: string, selectCols: string): DbDocRow | null {
   // Try to match by virtual path first
   let doc = db.prepare(`
     SELECT ${selectCols}
@@ -6336,30 +6373,7 @@ export function findDocument(db: Database, filename: string, options: { includeB
     }
   }
 
-  if (!doc) {
-    const ignored = getIgnoredLookupMatch(db, filepath);
-    if (ignored) return ignored;
-
-    const similar = findSimilarFiles(db, filepath, 5, 5);
-    return { error: "not_found", query: filename, similarFiles: similar };
-  }
-
-  // Get context using virtual path
-  const virtualPath = doc.virtual_path || `qmd://${doc.collection}/${doc.display_path}`;
-  const context = getContextForFile(db, virtualPath);
-
-  return {
-    filepath: virtualPath,
-    displayPath: doc.display_path,
-    title: doc.title,
-    context,
-    hash: doc.hash,
-    docid: getDocid(doc.hash),
-    collectionName: doc.collection,
-    modifiedAt: doc.modified_at,
-    bodyLength: doc.body_length,
-    ...(options.includeBody && doc.body !== undefined && { body: doc.body }),
-  };
+  return doc;
 }
 
 /**
