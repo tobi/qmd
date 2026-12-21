@@ -1141,11 +1141,37 @@ describe("CLI Multi-Get Command", () => {
     const { stdout, stderr, exitCode } = await runQmd([
       "multi-get",
       "pi.md, ZZZ-nonexistent.md",
+      "--json",
     ], { dbPath: localDbPath });
-    expect(stdout).not.toContain("API Documentation");
+    expect(exitCode).toBe(1);
+    expect(stdout).toBe("");
     expect(stderr).toContain("File not found: pi.md");
     expect(stderr).toContain("File not found: ZZZ-nonexistent.md");
     expect(stderr).not.toMatch(/api\.md/i);
+  });
+
+  test("comma-list returns documents when some entries are missing", async () => {
+    const { stdout, stderr, exitCode } = await runQmd([
+      "multi-get",
+      "README.md, ZZZ-nonexistent.md",
+      "--json",
+    ], { dbPath: localDbPath });
+    expect(exitCode).toBe(0);
+    expect(stderr).toContain("File not found: ZZZ-nonexistent.md");
+    expect(JSON.parse(stdout)).toMatchObject([
+      { file: "qmd://fixtures/README.md", title: "Test Project" },
+    ]);
+  });
+
+  test("rejects a comma-list containing only separators", async () => {
+    const { stdout, stderr, exitCode } = await runQmd([
+      "multi-get",
+      ", ,",
+      "--json",
+    ], { dbPath: localDbPath });
+    expect(exitCode).toBe(1);
+    expect(stdout).toBe("");
+    expect(stderr).toContain("No files matched pattern:");
   });
 
   test("--md output includes a #docid for each file", async () => {
