@@ -4541,10 +4541,12 @@ export function findSimilarFiles(db: Database, query: string, maxDistance: numbe
     WHERE d.active = 1
   `);
   // Large-result query (all active docs, up to 9k): iterate to bound heap
-  const queryLower = query.toLowerCase();
+  // Compare in NFC so a query typed in another normalization form than the
+  // stored path is scored by characters, not by decomposed code units.
+  const queryLower = query.normalize("NFC").toLowerCase();
   const scored: { path: string; dist: number }[] = [];
   for (const f of stmt.iterate() as IterableIterator<{ path: string }>) {
-    const dist = levenshtein(f.path.toLowerCase(), queryLower);
+    const dist = levenshtein(f.path.normalize("NFC").toLowerCase(), queryLower);
     if (dist <= maxDistance) scored.push({ path: f.path, dist });
   }
   return scored
@@ -4565,7 +4567,10 @@ export function matchFilesByGlob(db: Database, pattern: string): { filepath: str
     WHERE d.active = 1
   `);
   // Large-result query: iterate to bound heap (all active docs)
-  const isMatch = picomatch(pattern);
+  // Match in NFC so a pattern and a stored path in different Unicode
+  // normalization forms (NFD names on macOS) still match.
+  const isMatchRaw = picomatch(pattern.normalize("NFC"));
+  const isMatch = (path: string) => isMatchRaw(path.normalize("NFC"));
   const results: { filepath: string; displayPath: string; bodyLength: number }[] = [];
   for (const f of stmt.iterate() as IterableIterator<{ virtual_path: string; body_length: number; path: string; collection: string }>) {
     if (isMatch(f.virtual_path) || isMatch(f.path) || isMatch(f.collection + '/' + f.path)) {
@@ -6295,7 +6300,7 @@ export function findDocument(db: Database, filename: string, options: { includeB
   // Finder or synced from iCloud, while typed or pasted input is usually
   // composed (NFC). Retry with the other normalization forms before giving up.
   let doc: DbDocRow | null = null;
-  for (const candidate of new Set([filepath, filepath.normalize("NFC"), filepath.normalize("NFD")])) {
+  for (const candidate of unicodePathForms(filepath)) {
     doc = lookupDocumentRow(db, candidate, selectCols);
     if (doc) break;
   }
@@ -6326,6 +6331,14 @@ export function findDocument(db: Database, filename: string, options: { includeB
   };
 }
 
+/**
+ * The input as typed, then its NFC and NFD forms (deduplicated, so ASCII
+ * input yields a single form).
+ */
+function unicodePathForms(path: string): string[] {
+  return [...new Set([path, path.normalize("NFC"), path.normalize("NFD")])];
+}
+
 function lookupDocumentRow(db: Database, filepath: string, selectCols: string): DbDocRow | null {
   // Try to match by virtual path first
   let doc = db.prepare(`
@@ -6350,18 +6363,23 @@ function lookupDocumentRow(db: Database, filepath: string, selectCols: string): 
   if (!doc && !filepath.startsWith('qmd://')) {
     const collections = getStoreCollections(db);
     for (const coll of collections) {
-      let relativePath: string | null = null;
+      let relativePaths: string[] = [];
 
-      // If filepath is absolute and starts with collection path, extract relative part
-      if (filepath.startsWith(coll.path + '/')) {
-        relativePath = filepath.slice(coll.path.length + 1);
+      // If filepath is absolute and starts with collection path, extract relative part.
+      // The collection root and the indexed relative paths can be stored in
+      // different normalization forms, so compare the root in NFC and try
+      // every form of the remainder.
+      const rootNfc = coll.path.normalize("NFC") + '/';
+      const filepathNfc = filepath.normalize("NFC");
+      if (filepathNfc.startsWith(rootNfc)) {
+        relativePaths = unicodePathForms(filepathNfc.slice(rootNfc.length));
       }
       // Otherwise treat filepath as relative to collection
       else if (!filepath.startsWith('/')) {
-        relativePath = filepath;
+        relativePaths = [filepath];
       }
 
-      if (relativePath) {
+      for (const relativePath of relativePaths) {
         doc = db.prepare(`
           SELECT ${selectCols}
           FROM documents d
@@ -6370,6 +6388,7 @@ function lookupDocumentRow(db: Database, filepath: string, selectCols: string): 
         `).get(coll.name, relativePath) as DbDocRow | null;
         if (doc) break;
       }
+      if (doc) break;
     }
   }
 
@@ -6520,31 +6539,41 @@ export function resolveCommaListName(db: Database, name: string): CommaListResol
     return finishCommaListResolve(db, trimmed, rows);
   }
 
+  // Each tier tries the name as typed, then its other Unicode normalization
+  // forms (macOS stores many non-ASCII names decomposed), before the next tier.
+  const firstHit = (
+    whereSql: string,
+    params: (form: string) => string[],
+    forms: string[] = unicodePathForms(trimmed),
+  ): CommaListRow[] => {
+    for (const form of forms) {
+      const rows = commaListSelect(db, whereSql, params(form));
+      if (rows.length > 0) return rows;
+    }
+    return [];
+  };
+
   if (isVirtualPath(trimmed)) {
     const parsed = parseVirtualPath(trimmed);
     if (!parsed) return finishCommaListResolve(db, trimmed, []);
-    const rows = commaListSelect(
-      db,
+    const rows = firstHit(
       `d.collection = ? AND d.path = ?`,
-      [parsed.collectionName, parsed.path],
+      (form) => [parsed.collectionName, form],
+      unicodePathForms(parsed.path),
     );
     return finishCommaListResolve(db, trimmed, rows);
   }
 
   // 1. Exact collection-prefixed path (collection/relpath)
-  let rows = commaListSelect(db, `d.collection || '/' || d.path = ?`, [trimmed]);
+  let rows = firstHit(`d.collection || '/' || d.path = ?`, (form) => [form]);
   if (rows.length > 0) return finishCommaListResolve(db, trimmed, rows);
 
   // 2. Exact document path
-  rows = commaListSelect(db, `d.path = ?`, [trimmed]);
+  rows = firstHit(`d.path = ?`, (form) => [form]);
   if (rows.length > 0) return finishCommaListResolve(db, trimmed, rows);
 
   // 3. Path-boundary suffix: matches `dir/name`, not mid-filename fragments
-  rows = commaListSelect(
-    db,
-    `d.path LIKE ? ESCAPE '#'`,
-    [`%/${escapeLikePattern(trimmed)}`],
-  );
+  rows = firstHit(`d.path LIKE ? ESCAPE '#'`, (form) => [`%/${escapeLikePattern(form)}`]);
   return finishCommaListResolve(db, trimmed, rows);
 }
 

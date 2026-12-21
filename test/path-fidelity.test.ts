@@ -41,6 +41,8 @@ import {
   findOrMigrateLegacyDocument,
   findActiveDocument,
   findDocument,
+  findDocuments,
+  upsertStoreCollection,
 } from "../src/store.js";
 import type { CollectionConfig } from "../src/collections.js";
 
@@ -479,6 +481,70 @@ describe("Path fidelity — separator collisions (#717)", () => {
       expect(composed.displayPath).toBe(`unicode/${nfcName}`);
       expect(composed.body).toContain("stored composed");
     }
+    store.close();
+  });
+
+  test("when both normalization forms are indexed, the form as typed wins", async () => {
+    const store = createStore(join(testDir, "nfd-both.sqlite"));
+    const now = new Date().toISOString();
+    const nfc = "\uc6b4\ub3d9.md".normalize("NFC");
+    const nfd = nfc.normalize("NFD");
+    for (const [name, content] of [[nfc, "# composed\n"], [nfd, "# decomposed\n"]] as const) {
+      const hash = await hashContent(content);
+      insertContent(store.db, hash, content, now);
+      insertDocument(store.db, "both", name, name, hash, now, now);
+    }
+
+    for (const [query, expected] of [[nfc, "composed"], [nfd, "decomposed"]] as const) {
+      const doc = findDocument(store.db, `qmd://both/${query}`, { includeBody: true });
+      expect("error" in doc).toBe(false);
+      if (!("error" in doc)) expect(doc.body).toContain(expected);
+    }
+    store.close();
+  });
+
+  test("findDocument matches an absolute path whose collection root uses another normalization form", async () => {
+    const store = createStore(join(testDir, "nfd-abs.sqlite"));
+    const now = new Date().toISOString();
+    const root = "/tmp/\uba54\ubaa8".normalize("NFC");
+    upsertStoreCollection(store.db, "abs", { path: root, pattern: "**/*.md" });
+    const name = "\uc6b4\ub3d9/\ubc1c\ub9ac.md".normalize("NFD");
+    const content = "# abs\n";
+    const hash = await hashContent(content);
+    insertContent(store.db, hash, content, now);
+    insertDocument(store.db, "abs", name, name, hash, now, now);
+
+    for (const query of [`${root}/${name}`.normalize("NFC"), `${root}/${name}`.normalize("NFD")]) {
+      const doc = findDocument(store.db, query);
+      expect("error" in doc).toBe(false);
+      if (!("error" in doc)) expect(doc.displayPath).toBe(`abs/${name}`);
+    }
+    store.close();
+  });
+
+  test("multi-get and not-found suggestions match across Unicode normalization forms", async () => {
+    const store = createStore(join(testDir, "nfd-multi.sqlite"));
+    const now = new Date().toISOString();
+    const names = ["\uc6b4\ub3d9/\ubc1c\ub9ac.md", "\uc6b4\ub3d9/\uc218\uc601.md"].map((n) => n.normalize("NFD"));
+    for (const name of names) {
+      const content = `# ${name}\n`;
+      const hash = await hashContent(content);
+      insertContent(store.db, hash, content, now);
+      insertDocument(store.db, "multi", name, name, hash, now, now);
+    }
+    const typed = names.map((n) => n.normalize("NFC"));
+
+    const list = findDocuments(store.db, `${typed[0]}, qmd://multi/${typed[1]}`);
+    expect(list.errors).toEqual([]);
+    expect(list.docs.map((d) => !d.skipped && d.doc.displayPath).sort()).toEqual(names.map((n) => `multi/${n}`).sort());
+
+    const glob = findDocuments(store.db, "\uc6b4\ub3d9/*.md".normalize("NFC"));
+    expect(glob.errors).toEqual([]);
+    expect(glob.docs).toHaveLength(2);
+
+    const missing = findDocument(store.db, `${typed[0]}x`);
+    expect("error" in missing).toBe(true);
+    if ("error" in missing && missing.error === "not_found") expect(missing.similarFiles).toContain(names[0]);
     store.close();
   });
 

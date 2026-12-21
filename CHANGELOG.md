@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `qmd get` (and the MCP/SDK `get`) now find a document whose path was typed in a different Unicode normalization form than the one stored. macOS reports many Korean and accented filenames in decomposed form (NFD), so a composed (NFC) path typed or pasted by the user returned "Document not found".
+- `qmd get` and `qmd multi-get` (and the MCP/SDK equivalents) now find documents whose path is typed in a different Unicode normalization form than the one stored. macOS reports many Korean and accented filenames decomposed (NFD), so a composed (NFC) path returned "Document not found" (#1204).
 - Open an already-initialized store without taking the write lock, so read-only commands (`status`, `search`, `get`, `query`) and MCP startup no longer wait out `busy_timeout` and fail while `qmd update` or `qmd embed` is writing (#1133).
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
 
