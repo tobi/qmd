@@ -129,6 +129,7 @@ import {
   type NamedCollection,
   type ContextMap,
 } from "./collections.js";
+import { resolveLocalConfigPaths } from "./trust.js";
 
 // Re-export types for SDK consumers
 export type {
@@ -711,7 +712,10 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
   // collection another process published in between, and stamp the stale
   // document's hash over the result. An inline snapshot is process-local: it
   // has no file to serialize on and is applied as given.
-  configScope?.withLockedConfig((authoritative) => syncConfigToDb(db, authoritative));
+  configScope?.withLockedConfig((authoritative) => syncConfigToDb(
+    db,
+    options.configPath ? resolveLocalConfigPaths(authoritative, options.configPath) : authoritative,
+  ));
   internal.llm = llm;
 
   // Every operation this store exposes is admitted here before it touches the

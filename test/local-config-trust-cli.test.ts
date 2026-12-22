@@ -26,14 +26,15 @@ let outsideDir: string;
 function runQmd(
   args: string[],
   env: Record<string, string> = {},
+  cwd: string = projectDir,
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   return new Promise((resolve, reject) => {
     const proc = spawn(process.execPath, [...runnerArgs, ...args], {
-      cwd: projectDir,
+      cwd,
       env: {
         ...process.env,
         QMD_CONFIG_DIR: configDir,
-        PWD: projectDir,
+        PWD: cwd,
         QMD_DOCTOR_DEVICE_PROBE: "0",
         ...env,
       },
@@ -182,5 +183,25 @@ describe("qmd update with only in-project paths", () => {
     expect(result.stdout).toContain("Indexed: 1 new");
     expect(result.stdout).not.toContain("qmd trust");
     expect(result.exitCode).toBe(0);
+  }, 120_000);
+
+  test("resolves relative paths against the project root from a subdirectory", async () => {
+    writeLocalConfig([
+      "collections:",
+      "  docs:",
+      "    path: ./docs",
+      '    pattern: "**/*.md"',
+      "",
+    ].join("\n"));
+    const subdir = join(projectDir, "docs");
+
+    const fromSubdir = await runQmd(["update"], {}, subdir);
+    expect(fromSubdir.stdout).toContain("Indexed: 1 new");
+    expect(fromSubdir.stdout).not.toContain("Collection root not found");
+    expect(fromSubdir.exitCode).toBe(0);
+
+    // Same files from the root: the working directory must not matter.
+    const fromRoot = await runQmd(["update"]);
+    expect(fromRoot.stdout).toContain("Indexed: 0 new, 0 updated, 1 unchanged");
   }, 120_000);
 });

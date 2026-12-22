@@ -43,7 +43,7 @@
 import { createHash, randomBytes } from "crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "path";
-import { getConfigDir } from "./collections.js";
+import { getConfigDir, type CollectionConfig } from "./collections.js";
 import { openDatabase } from "./db.js";
 import { qmdHomedir } from "./paths.js";
 import { copyCommandProcessorSpec, type CommandProcessorSpec } from "./processors.js";
@@ -150,6 +150,22 @@ export function resolveConfigCollectionPath(rawPath: string, configPath: string)
   if (!expanded) return projectRootFromConfig(configPath);
   if (isAbsolute(expanded)) return resolve(expanded);
   return resolve(projectRootFromConfig(configPath), expanded);
+}
+
+/**
+ * The config as the index should store it: relative collection paths in a
+ * project-local config become absolute, so `store_collections` means the same
+ * directory whatever the process cwd. Returns a copy; the YAML keeps the
+ * portable relative form. Global and inline configs are returned unchanged.
+ */
+export function resolveLocalConfigPaths(config: CollectionConfig, configPath: string): CollectionConfig {
+  if (!isLocalConfigPath(configPath)) return config;
+  return {
+    ...config,
+    collections: Object.fromEntries(Object.entries(config.collections).map(
+      ([name, coll]) => [name, { ...coll, path: resolveConfigCollectionPath(coll.path, configPath) }],
+    )),
+  };
 }
 
 function realOrResolve(path: string): string {

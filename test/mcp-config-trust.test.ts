@@ -143,6 +143,21 @@ describe("MCP startup config trust (also runs in CI)", () => {
     expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
+  test("relative collection paths are stored against the project root, not the cwd", async () => {
+    config.collections.docs!.path = "./docs";
+    writeConfig();
+    const original = readFileSync(configPath, "utf8");
+    await startAndStop();
+
+    // Same rows whether the MCP server or an SDK store syncs the config.
+    for (const options of [{ dbPath }, { dbPath, configPath }]) {
+      const store = await createStore(options);
+      try { expect((await store.listCollections())[0]!.pwd).toBe(join(root, "docs")); }
+      finally { await store.close(); }
+    }
+    expect(readFileSync(configPath, "utf8")).toBe(original);
+  });
+
   test("matching trust preserves remote identity; changing only apiKeyEnv invalidates it", async () => {
     recordTrust(configPath, sensitiveDigest(snapshot(), configPath, builtins));
     expect(await startAndStop()).toEqual({
