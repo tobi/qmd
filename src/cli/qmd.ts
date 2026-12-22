@@ -166,6 +166,7 @@ import {
   hasGatedItems,
   isCollectionPathInsideProject,
   isLocalConfigPath,
+  resolveLocalConfigPaths,
   isLocalConfigTrustOptedIn,
   isTrusted,
   listTrusted,
@@ -217,7 +218,7 @@ function getStore(): ReturnType<typeof createStore> {
     });
     store = createStore(storeDbPathOverride);
     // Sync YAML config into SQLite store_collections so store.ts reads from DB.
-    withConfigLocked((fresh) => syncConfigToDb(store!.db, fresh));
+    withConfigLocked((fresh) => syncConfigToDb(store!.db, resolveLocalConfigPaths(fresh, getConfigPath())));
     setDefaultLlamaCpp(llm);
     store.llm = llm;
   }
@@ -233,7 +234,7 @@ function resyncConfig(): void {
   const s = getStore();
   withConfigLocked((config) => {
     invalidateConfigHash(s.db);
-    syncConfigToDb(s.db, config);
+    syncConfigToDb(s.db, resolveLocalConfigPaths(config, getConfigPath()));
   });
 }
 
@@ -517,7 +518,7 @@ function initLocalIndex(): void {
 
   const localStore = createStore(dbPath);
   try {
-    withConfigLocked((config) => syncConfigToDb(localStore.db, config));
+    withConfigLocked((config) => syncConfigToDb(localStore.db, resolveLocalConfigPaths(config, configPath)));
   } finally {
     localStore.close();
   }

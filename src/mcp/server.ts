@@ -38,7 +38,7 @@ import {
 } from "../index.js";
 import { getConfigPath, loadConfig } from "../collections.js";
 import { DEFAULT_EMBED_MODEL_URI, DEFAULT_GENERATE_MODEL_URI, DEFAULT_RERANK_MODEL_URI } from "../llm.js";
-import { decideLocalConfigGate, type SensitiveSnapshot } from "../trust.js";
+import { decideLocalConfigGate, resolveLocalConfigPaths, type SensitiveSnapshot } from "../trust.js";
 import { formatMetadataKeySummaries } from "../metadata-format.js";
 import { enableProductionMode } from "../store.js";
 import { checkRequestOrigin, resolveOriginGuard } from "./origin-guard.js";
@@ -1653,7 +1653,7 @@ async function createMcpStore(options: McpStartupOptions): Promise<QMDStore> {
     },
     isInteractive: false,
   });
-  const storeConfig = { ...config };
+  const storeConfig = { ...resolveLocalConfigPaths(config, configPath) };
   // Drop every configured URI and option, not the deliberate process env or
   // built-in defaults. Never mutate the loaded config or write it back to YAML.
   if (decision.action !== "run") delete storeConfig.models;
