@@ -81,10 +81,15 @@ function validateMatchArgument(match: unknown): { match?: MetadataMatch; error?:
   }
 }
 
+/** Match search's whitespace handling without dropping explicit blank names. */
+function normalizeCollectionNames(collections?: string[]): string[] | undefined {
+  return collections?.map(name => name.trim());
+}
+
 /** Check explicit collection names against the live index without counting documents. */
 function getCollectionFilterError(store: QMDStore, collections?: string[]): string | undefined {
-  const unknown = collections?.find(name => !store.internal.getCollectionByName(name));
-  return unknown === undefined ? undefined : `Collection not found: ${unknown}`;
+  const unknown = collections?.find(name => !name || !store.internal.getCollectionByName(name));
+  return unknown === undefined ? undefined : `Collection not found: ${unknown || "(blank name)"}`;
 }
 
 /** Pick the named fields of a JSON body that must be numbers when present. */
@@ -437,7 +442,7 @@ Intent-aware lex (C++ performance, not sports):
         ),
       }),
     },
-    track(async ({ query, searches, limit, minScore, candidateLimit, collections, filter, intent, rerank }, ctx) => {
+    track(async ({ query, searches, limit, minScore, candidateLimit, collections: rawCollections, filter, intent, rerank }, ctx) => {
       // Require exactly one of `query` (plain text, auto-expanded) or `searches` (typed sub-queries).
       if (!query && (!searches || searches.length === 0)) {
         return {
@@ -453,6 +458,7 @@ Intent-aware lex (C++ performance, not sports):
       }
 
       const filterValidation = validateFilterArgument(filter);
+      const collections = normalizeCollectionNames(rawCollections);
       const validationError = filterValidation.error ?? getCollectionFilterError(store, collections);
       if (validationError) {
         return {
@@ -755,9 +761,10 @@ Every value reported here can be matched with \`{field: '<metadata-key>', operat
         minCount: z.number().int().positive().optional().default(1).describe("Hide values held by fewer documents than this (default: 1)"),
       }),
     },
-    track(async ({ collections, match, filter, keyLimit, keyOffset, valueLimit, valueOffset, sort, minCount }) => {
+    track(async ({ collections: rawCollections, match, filter, keyLimit, keyOffset, valueLimit, valueOffset, sort, minCount }) => {
       const matchValidation = validateMatchArgument(match);
       const filterValidation = validateFilterArgument(filter);
+      const collections = normalizeCollectionNames(rawCollections);
       const validationError = matchValidation.error ?? filterValidation.error ?? getCollectionFilterError(store, collections);
       if (validationError) {
         return {
@@ -2147,7 +2154,8 @@ export async function startMcpHttpServer(
           restFilter = filterValidation.filter;
         }
 
-        const collections = Array.isArray(params.collections) ? params.collections.map(String) : undefined;
+        const rawCollections = Array.isArray(params.collections) ? params.collections.map(String) : undefined;
+        const collections = normalizeCollectionNames(rawCollections);
         const collectionError = getCollectionFilterError(store, collections);
         if (collectionError) {
           nodeRes.writeHead(400, { "Content-Type": "application/json" });
@@ -2268,7 +2276,7 @@ export async function startMcpHttpServer(
           return;
         }
 
-        const collections = params.collections?.map(String);
+        const collections = normalizeCollectionNames(params.collections?.map(String));
         const collectionError = getCollectionFilterError(store, collections);
         if (collectionError) {
           nodeRes.writeHead(400, { "Content-Type": "application/json" });

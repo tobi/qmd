@@ -434,6 +434,46 @@ describe("MCP and HTTP metadata filter", () => {
     expect(rest.json.results).toEqual([]);
   });
 
+  test("MCP query and metadata trim explicit collection names", async () => {
+    const collections = ["\t docs \n"];
+    const query = await callQueryTool({
+      searches: [{ type: "lex", query: "http keyword" }], rerank: false, collections,
+    });
+    expect(query.status).toBe(200);
+    expect(query.json.result.isError).toBeFalsy();
+    expect(query.json.result.structuredContent.results).toHaveLength(3);
+
+    const metadata = await callTool("metadata", { collections });
+    expect(metadata.status).toBe(200);
+    expect(metadata.json.result.isError).toBeFalsy();
+    expect(metadata.json.result.structuredContent.documents).toBe(3);
+  });
+
+  test.each(["/query", "/search", "/metadata"])("POST %s trims explicit collection names", async (path) => {
+    const args = path === "/metadata"
+      ? {}
+      : { searches: [{ type: "lex", query: "http keyword" }], rerank: false };
+    const { status, json } = await postJson(path, { ...args, collections: [" empty "] });
+    expect(status).toBe(200);
+    if (path === "/metadata") {
+      expect(json.documents).toBe(0);
+    } else {
+      expect(json.results).toEqual([]);
+    }
+  });
+
+  test("MCP and REST query reject blank-only collection names", async () => {
+    const args = { searches: [{ type: "lex", query: "http keyword" }], rerank: false, collections: [" \t "] };
+    const mcp = await callQueryTool(args);
+    expect(mcp.status).toBe(200);
+    expect(mcp.json.result.isError).toBe(true);
+    expect(mcp.json.result.content[0].text).toMatch(/Collection not found:/);
+
+    const rest = await postJson("/query", args);
+    expect(rest.status).toBe(400);
+    expect(rest.json.error).toMatch(/Collection not found:/);
+  });
+
   test("MCP metadata tool returns key summaries as structured content and CLI-shaped text", async () => {
     const { status, json } = await callTool("metadata", { match: { field: "key", operator: "eq", value: "status" } });
     expect(status).toBe(200);
