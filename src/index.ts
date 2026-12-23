@@ -874,8 +874,8 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
       filter: opts?.filter === undefined ? undefined : parseMetadataFilter(opts.filter),
     })),
     getDefaultCollectionNames: () => admit("getDefaultCollectionNames", async () => {
-      const collections = storeListCollections(db);
-      return collections.filter(c => c.includeByDefault).map(c => c.name);
+      // Search needs the current configuration, not per-collection document counts.
+      return getStoreCollections(db).filter(c => c.includeByDefault !== false).map(c => c.name);
     }),
 
     // Context Management — same order as collections: the configuration is
