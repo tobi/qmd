@@ -2738,6 +2738,22 @@ describe("Snippet Extraction", () => {
     expect(snippet).toContain("Line 4"); // Context after
   });
 
+  test("extractSnippet drops preceding context that would hide the matching line", () => {
+    const body = ["Title", "x".repeat(600), "Use zephyrneedle to retry.", "After"].join("\n");
+    const result = extractSnippet(body, "zephyrneedle", 300);
+
+    expect(result.line).toBe(3);
+    expect(result.snippet).toBe("@@ -3,2 @@ (2 before, 0 after)\nUse zephyrneedle to retry.\nAfter");
+    expect(result.linesBefore).toBe(2);
+    expect(result.snippetLines).toBe(2);
+  });
+
+  test("extractSnippet keeps preceding context when the match fits exactly", () => {
+    const body = "before\nneedle\ntrailing text";
+    const result = extractSnippet(body, "needle", 16);
+    expect(result.snippet).toContain("\nbefore\nneedle...");
+  });
+
   test("extractSnippet respects maxLen for content", () => {
     const body = "A".repeat(1000);
     const result = extractSnippet(body, "query", 100);

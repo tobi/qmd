@@ -6805,10 +6805,18 @@ export function extractSnippet(body: string, query: string, maxLen = 500, chunkP
       : 0;
   }
 
-  const start = Math.max(0, bestLine - 1);
+  let start = Math.max(0, bestLine - 1);
   const end = Math.min(lines.length, bestLine + 3);
   const snippetLines = lines.slice(start, end);
   let snippetText = snippetLines.join('\n');
+
+  // Drop leading context only if truncation would cut into the selected line.
+  if (start < bestLine && snippetText.length > maxLen &&
+      lines[start]!.length + 1 + lines[bestLine]!.length > maxLen - 3) {
+    start = bestLine;
+    snippetLines.shift();
+    snippetText = snippetLines.join('\n');
+  }
 
   // If we focused on a chunk window and it produced an empty/whitespace-only snippet,
   // fall back to a full-document snippet so we always show something useful.
