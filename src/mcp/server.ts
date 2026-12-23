@@ -269,9 +269,6 @@ async function createMcpServer(store: QMDStore, inflight?: InflightGate): Promis
     },
   );
 
-  // Pre-fetch default collection names for search tools
-  const defaultCollectionNames = await store.getDefaultCollectionNames();
-
   // ---------------------------------------------------------------------------
   // Resource: qmd://{path} - read-only access to documents by path
   // Note: No list() - documents are discovered via search tools
@@ -454,8 +451,8 @@ Intent-aware lex (C++ performance, not sports):
         };
       }
 
-      // Use default collections if none specified
-      const effectiveCollections = collections ?? defaultCollectionNames;
+      // Another process can change the indexed collections during a stdio session.
+      const effectiveCollections = collections ?? await store.getDefaultCollectionNames();
 
       // Plain `query` is auto-expanded by the SDK (expand → fuse → rerank);
       // `searches` runs the caller's typed sub-queries directly.
@@ -759,7 +756,7 @@ Every value reported here can be matched with \`{field: '<metadata-key>', operat
         };
       }
 
-      const effectiveCollections = collections ?? defaultCollectionNames;
+      const effectiveCollections = collections ?? await store.getDefaultCollectionNames();
       let result: ListMetadataResult;
       try {
         result = await store.listMetadata({
@@ -1839,9 +1836,6 @@ export async function startMcpHttpServer(
   enableProductionMode();
   const store = await createMcpStore(options);
 
-  // Pre-fetch default collection names for REST endpoint
-  const defaultCollectionNames = await store.getDefaultCollectionNames();
-
   // One admission/drain barrier for every request on this listener: REST
   // routes and /mcp alike share the store that stop() closes.
   const lifecycle = options.lifecycle ?? createMcpLifecycle();
@@ -2140,8 +2134,9 @@ export async function startMcpHttpServer(
           restFilter = filterValidation.filter;
         }
 
-        // Use default collections if none specified
-        const effectiveCollections = Array.isArray(params.collections) ? params.collections.map(String) : defaultCollectionNames;
+        const effectiveCollections = Array.isArray(params.collections)
+          ? params.collections.map(String)
+          : await store.getDefaultCollectionNames();
 
         // The abort signal reaches the embedding/rerank stages, so a client
         // that hangs up or a shutdown deadline stops paying for work whose
@@ -2255,8 +2250,7 @@ export async function startMcpHttpServer(
           return;
         }
 
-        // Use default collections if none specified
-        const effectiveCollections = params.collections ? params.collections.map(String) : defaultCollectionNames;
+        const effectiveCollections = params.collections?.map(String) ?? await store.getDefaultCollectionNames();
 
         let result: ListMetadataResult;
         try {

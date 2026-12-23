@@ -332,6 +332,31 @@ describe("MCP and HTTP metadata filter", () => {
     }
   });
 
+  test("REST search and metadata pick up collections indexed after startup", async () => {
+    const notes = await mkdtemp(join(testDir, "notes-"));
+    await writeFile(join(notes, "handoff.md"), buildDoc("reviewed", "# Handoff\n\nCheck the deployment logs."));
+    const writer = await createStore({ dbPath });
+    try {
+      await writer.addCollection("notes", { path: notes });
+      await writer.update({ collections: ["notes"] });
+
+      const query = { searches: [{ type: "lex", query: "deployment" }], rerank: false };
+      const scoped = await postJson("/query", { ...query, collections: ["notes"] });
+      expect(scoped.json.results).toMatchObject([{ file: "qmd://notes/handoff.md" }]);
+      expect((await postJson("/query", { ...query, collections: ["docs"] })).json.results).toEqual([]);
+      for (const path of ["/query", "/search"]) {
+        const { status, json } = await postJson(path, query);
+        expect(status).toBe(200);
+        expect(json.results).toEqual(scoped.json.results);
+      }
+      const metadata = await postJson("/metadata", { match: { field: "key", operator: "eq", value: "status" } });
+      expect(metadata.json.keys[0].types[0].values).toContainEqual({ value: "reviewed", documents: 1 });
+    } finally {
+      await writer.removeCollection("notes");
+      await writer.close();
+    }
+  });
+
   test("POST /query applies the filter and includes metadata", async () => {
     const { status, json } = await postJson("/query", {
       searches: [{ type: "lex", query: "http keyword" }],

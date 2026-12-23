@@ -1365,6 +1365,7 @@ describe("config initialization", () => {
 
     const collections = await store.listCollections();
     expect(collections).toHaveLength(2);
+    expect(await store.getDefaultCollectionNames()).toEqual(["docs"]);
     await store.close();
   });
 });
