@@ -134,6 +134,7 @@ import {
   formatDocuments,
   escapeXml,
   escapeCSV,
+  formatETA,
   type OutputFormat,
 } from "./formatter.js";
 import { resolveCommit } from "./version.js";
@@ -393,12 +394,6 @@ const progress = {
   },
 };
 
-// Format seconds into human-readable ETA
-function formatETA(seconds: number): string {
-  if (seconds < 60) return `${Math.round(seconds)}s`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`;
-  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
-}
 
 
 // Check index health and print warnings/tips

@@ -26,6 +26,7 @@ import {
   documentToMarkdown,
   documentToXml,
   formatDocument,
+  formatETA,
   type MultiGetFile,
 } from "../src/cli/formatter.js";
 import type { SearchResult, DocumentResult } from "../src/store.js";
@@ -307,5 +308,26 @@ describe("single document omits context when null", () => {
   test("XML format does not show context element when null", () => {
     const output = documentToXml(doc);
     expect(output).not.toContain("<context>");
+  });
+});
+
+describe("formatETA", () => {
+  test("carries rounded seconds into the next minute", () => {
+    expect(formatETA(59.6)).toBe("1m 0s");
+    expect(formatETA(119.6)).toBe("2m 0s");
+    expect(formatETA(3599.6)).toBe("1h 0m");
+  });
+
+  test("never shows 60 seconds", () => {
+    for (let tenths = 0; tenths < 2 * 36000; tenths++) {
+      expect(formatETA(tenths / 10)).not.toMatch(/(^|\s)60s$/);
+    }
+  });
+
+  test("formats times away from the edges as before", () => {
+    expect(formatETA(0)).toBe("0s");
+    expect(formatETA(42.4)).toBe("42s");
+    expect(formatETA(185)).toBe("3m 5s");
+    expect(formatETA(7800)).toBe("2h 10m");
   });
 });

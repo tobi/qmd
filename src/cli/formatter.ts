@@ -433,3 +433,14 @@ export function formatDocuments(
       return documentsToJson(results);
   }
 }
+
+/**
+ * Format seconds into a human-readable ETA or elapsed time: "42s", "3m 5s", "2h 10m".
+ * Rounds to whole seconds before splitting, so 119.6 seconds reads "2m 0s" and not "1m 60s".
+ */
+export function formatETA(seconds: number): string {
+  const total = Math.round(seconds);
+  if (total < 60) return `${total}s`;
+  if (total < 3600) return `${Math.floor(total / 60)}m ${total % 60}s`;
+  return `${Math.floor(total / 3600)}h ${Math.floor((total % 3600) / 60)}m`;
+}
