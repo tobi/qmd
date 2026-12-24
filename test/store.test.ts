@@ -1705,6 +1705,30 @@ describe("FTS Search", () => {
     await cleanupTestDb(store);
   });
 
+  test("unscoped searchFTS breaks ties by original filepath before applying the limit", async () => {
+    const store = await createTestStore();
+    const collection = await createTestCollection();
+    try {
+      // The FTS tokenizer adds spaces around CJK, changing its sort order.
+      for (const path of ["中.md", "z.md", "a.md"]) {
+        await insertTestDocument(store.db, collection, {
+          displayPath: path,
+          body: "orion",
+        });
+      }
+
+      const all = store.searchFTS("orion", 3);
+      expect(all.map(r => r.filepath)).toEqual(
+        ["a.md", "z.md", "中.md"].map(path => `qmd://${collection}/${path}`)
+      );
+      for (const limit of [1, 2]) {
+        expect(store.searchFTS("orion", limit)).toEqual(all.slice(0, limit));
+      }
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
   test("searchFTS respects limit parameter", async () => {
     const store = await createTestStore();
     const collectionName = await createTestCollection();
