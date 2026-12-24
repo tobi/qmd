@@ -1419,6 +1419,9 @@ sub-query's contribution. Abbreviated:
 # Show index status and collections with contexts
 qmd status
 
+# Read index health as JSON (--json is an alias)
+qmd status --format json
+
 # Re-index all collections. If a collection has a configured update command
 # (e.g. `git pull`), it runs first — set one with `qmd collection update-cmd`.
 qmd update

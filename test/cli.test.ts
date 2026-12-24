@@ -719,6 +719,39 @@ describe("CLI Add Command", () => {
   });
 });
 
+describe("CLI status JSON", () => {
+  test("status --json emits a single object for an empty index", async () => {
+    const env = await createIsolatedTestEnv("status-empty");
+    const { stdout, exitCode } = await runQmd(["status", "--json"], env);
+    expect(exitCode).toBe(0);
+    expect(JSON.parse(stdout)).toMatchObject({
+      totalDocuments: 0,
+      totalVectors: 0,
+      needsEmbedding: 0,
+      pendingMetadata: 0,
+      collections: [],
+    });
+  });
+
+  test("status --format json reports pending work without exposing collection paths", async () => {
+    const env = await createIsolatedTestEnv("status-docs");
+    const added = await runQmd(["collection", "add", join(fixturesDir, "docs"), "--name", "docs"], env);
+    expect(added.exitCode).toBe(0);
+
+    const { stdout, exitCode } = await runQmd(["status", "--format", "json"], env);
+    expect(exitCode).toBe(0);
+    const status = JSON.parse(stdout);
+    expect(status).toMatchObject({
+      totalDocuments: 1,
+      totalVectors: 0,
+      needsEmbedding: 1,
+      collections: [{ name: "docs", documents: 1 }],
+    });
+    expect(status.collections[0]).not.toHaveProperty("path");
+    expect(status.collections[0]).not.toHaveProperty("pwd");
+  });
+});
+
 describe("CLI Status Command", () => {
   beforeEach(async () => {
     // Ensure we have indexed files

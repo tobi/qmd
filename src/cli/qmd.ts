@@ -558,7 +558,7 @@ function sanitizeDiagnosticMessage(message: string): string {
     .join("; ");
 }
 
-async function showStatus(): Promise<void> {
+async function showStatus(format: OutputFormat): Promise<void> {
   const dbPath = getDbPath();
   const db = getDb();
 
@@ -584,6 +584,28 @@ async function showStatus(): Promise<void> {
   // Most recent update across all collections
   const mostRecent = db.prepare(`SELECT MAX(modified_at) as latest FROM documents WHERE active = 1`).get() as { latest: string | null };
 
+  const orphanedVectors = countOrphanedVectors(db);
+  const pendingMetadata = countDocumentsPendingMetadata(db);
+
+  if (format === "json") {
+    console.log(JSON.stringify({
+      totalDocuments: totalDocs.count,
+      totalVectors: vectorCount.count,
+      orphanedVectors,
+      needsEmbedding,
+      hasVectorIndex: hasVectorIndex(db),
+      pendingMetadata,
+      indexSizeBytes: indexSize,
+      lastUpdated: mostRecent.latest,
+      collections: collections.map(col => ({
+        name: col.name,
+        documents: col.active_count,
+        lastUpdated: col.last_modified,
+      })),
+    }, null, 2));
+    return;
+  }
+
   console.log(`${c.bold}QMD Status${c.reset}\n`);
   console.log(`Index: ${dbPath}`);
   console.log(`Size:  ${formatBytes(indexSize)}`);
@@ -602,8 +624,6 @@ async function showStatus(): Promise<void> {
   }
   console.log("");
 
-  const orphanedVectors = countOrphanedVectors(db);
-
   console.log(`${c.bold}Documents${c.reset}`);
   console.log(`  Total:    ${totalDocs.count} files indexed`);
   console.log(`  Vectors:  ${vectorCount.count} embedded`);
@@ -618,7 +638,6 @@ async function showStatus(): Promise<void> {
   if (metadataKeyCount > 0) {
     console.log(`  Metadata: ${metadataKeyCount} keys across ${countDocumentsWithMetadata(db)} files (explore with 'qmd collection metadata')`);
   }
-  const pendingMetadata = countDocumentsPendingMetadata(db);
   if (pendingMetadata > 0) {
     console.log(`  ${c.yellow}Metadata: ${pendingMetadata} need extraction${c.reset} (run 'qmd update'; excluded from --filter searches)`);
   }
@@ -4006,7 +4025,7 @@ function showHelp(): void {
   console.log("");
   console.log("Maintenance:");
   console.log("  qmd init                      - Create a project-local .qmd index");
-  console.log("  qmd status                    - View index + collection health");
+  console.log("  qmd status [--format json]    - View index + collection health");
   console.log("  qmd update [--pull]           - Re-index collections (optionally git pull first)");
   console.log("  qmd trust [list|revoke]       - Approve a checked-in .qmd config's hooks/paths/models");
   console.log("  qmd embed [-f] [-c <name>]    - Generate/refresh vector embeddings");
@@ -5067,7 +5086,7 @@ if (isMain) {
       break;
 
     case "status":
-      await showStatus();
+      await showStatus(cli.opts.format);
       break;
 
     case "doctor":

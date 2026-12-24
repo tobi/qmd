@@ -75,6 +75,9 @@ test("CLI update/embed/typed vector query uses explicit loopback embeddings; sta
     const status = await run(root, ["status"]);
     expect(status.code, status.stderr).toBe(0);
     expect(status.stdout).toContain("configured remote (not probed; no local download)");
+    const jsonStatus = await run(root, ["status", "--json"]);
+    expect(jsonStatus.code, jsonStatus.stderr).toBe(0);
+    expect(JSON.parse(jsonStatus.stdout)).toMatchObject({ totalDocuments: 1, totalVectors: 1, needsEmbedding: 0 });
     const doctor = await run(root, ["doctor"]);
     expect(doctor.code, doctor.stderr).toBe(0);
     expect(doctor.stdout).toContain("configured remote (not probed; no local download)");
