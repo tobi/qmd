@@ -5347,12 +5347,20 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
   // a large collection can no longer crowd the others out of a window.
   const scoped = Boolean(names || filter);
 
+  // Apply the outer tie-breaker before discarding hits. The FTS filepath
+  // has spaces added around CJK characters, so sort by the original path.
+  const topK = scoped ? "" : `
+    ORDER BY bm25_score ASC, (
+      SELECT collection || '/' || path FROM documents WHERE id = documents_fts.rowid
+    ) ASC LIMIT ?`;
+  if (!scoped) params.push(limit);
+
   let sql = `
     WITH fts_matches AS ${scoped ? "MATERIALIZED " : ""}(
       SELECT rowid, bm25(documents_fts, 1.5, 4.0, 1.0) as bm25_score
       FROM documents_fts
       WHERE documents_fts MATCH ?
-      ${scoped ? "" : `ORDER BY bm25_score ASC LIMIT ${limit}`}
+      ${topK}
     )
     SELECT
       'qmd://' || d.collection || '/' || d.path as filepath,
