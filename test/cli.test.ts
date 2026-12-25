@@ -1813,6 +1813,23 @@ describe("CLI ls Command", () => {
     expect(stdout).not.toContain("qmd://fixtures/README.md");
   });
 
+  test("lists files whose stored path has another Unicode normalization form", async () => {
+    const env = await createIsolatedTestEnv("ls-unicode");
+    const dir = join(env.configDir, "docs");
+    const folder = "회의".normalize("NFD");
+    await mkdir(join(dir, folder), { recursive: true });
+    await writeFile(join(dir, folder, "a.md"), "# A\n");
+    await writeFile(join(dir, "b.md"), "# B\n");
+    const opts = { dbPath: env.dbPath, configDir: env.configDir };
+    expect((await runQmd(["collection", "add", dir, "--name", "n"], opts)).exitCode).toBe(0);
+
+    for (const form of ["NFC", "NFD"]) {
+      const { stdout } = await runQmd(["ls", `n/${"회의".normalize(form)}`], opts);
+      expect(stdout).toContain(`qmd://n/${folder}/a.md`);
+      expect(stdout).not.toContain("b.md");
+    }
+  });
+
   test("lists files with virtual path", async () => {
     const { stdout, exitCode } = await runQmd(["ls", "qmd://fixtures/docs"], { dbPath: localDbPath });
     expect(exitCode).toBe(0);

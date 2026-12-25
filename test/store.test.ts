@@ -1564,6 +1564,22 @@ describe("Path Context", () => {
     await cleanupTestDb(store);
   });
 
+  test("matches a context prefix across Unicode normalization forms", async () => {
+    const store = await createTestStore();
+    const collectionName = await createTestCollection({ pwd: "/test/collection", glob: "**/*.md" });
+    await addPathContext(collectionName, "/회의".normalize("NFC"), "Meeting notes");
+    await addPathContext(collectionName, "/résumés".normalize("NFD"), "CVs");
+    const meeting = "회의/a.md".normalize("NFD");
+    const cv = "résumés/b.md".normalize("NFC");
+    await insertTestDocument(store.db, collectionName, { name: "a", displayPath: meeting });
+    await insertTestDocument(store.db, collectionName, { name: "b", displayPath: cv });
+
+    expect(store.getContextForFile(`qmd://${collectionName}/${meeting}`)).toBe("Meeting notes");
+    expect(store.getContextForFile(`/test/collection/${cv}`)).toBe("CVs");
+
+    await cleanupTestDb(store);
+  });
+
   test("getContextForFile returns all matching contexts", async () => {
     const store = await createTestStore();
     const collectionName = await createTestCollection({ pwd: "/test/collection", glob: "**/*.md" });
