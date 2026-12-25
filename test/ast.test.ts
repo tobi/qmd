@@ -144,6 +144,15 @@ export function hashPassword(password: string): string {
     expect(firstImport).toBeDefined();
     expect(TS_SAMPLE.slice(firstImport!.pos, firstImport!.pos + 6)).toBe("import");
   });
+
+  test("does not emit inner declaration break points inside export_statement wrappers", async () => {
+    const code = `export class Bar {}\n\nexport function baz() {}\n`;
+    const points = await getASTBreakPoints(code, "src/export.ts");
+    expect(points.map(p => ({ pos: p.pos, type: p.type, slice: code.slice(p.pos, p.pos + 6) }))).toEqual([
+      { pos: 0, type: "ast:export", slice: "export" },
+      { pos: 21, type: "ast:export", slice: "export" },
+    ]);
+  });
 });
 
 // =============================================================================
@@ -188,6 +197,15 @@ def decorated_func():
     // Should capture __init__, authenticate, and validate_token as func
     const funcPoints = points.filter(p => p.type === "ast:func");
     expect(funcPoints.length).toBeGreaterThanOrEqual(3);
+  });
+
+  test("does not emit inner class/function break points inside decorated_definition wrappers", async () => {
+    const code = `@dataclass\nclass Foo:\n    pass\n\n@cache\ndef bar():\n    return 1\n`;
+    const points = await getASTBreakPoints(code, "decorated.py");
+    expect(points.map(p => ({ pos: p.pos, type: p.type, slice: code.slice(p.pos, p.pos + 1) }))).toEqual([
+      { pos: 0, type: "ast:decorated", slice: "@" },
+      { pos: 32, type: "ast:decorated", slice: "@" },
+    ]);
   });
 });
 

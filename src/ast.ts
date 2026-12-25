@@ -302,6 +302,13 @@ export async function getASTBreakPoints(
     const seen = new Map<number, BreakPoint>();
 
     for (const cap of captures) {
+      // Inner declarations wrapped by export_statement or decorated_definition
+      // are already represented at the outer wrapper's start offset.
+      const parentType = cap.node.parent?.type;
+      if (parentType === "export_statement" || parentType === "decorated_definition") {
+        continue;
+      }
+
       const pos = cap.node.startIndex;
       const score = SCORE_MAP[cap.name] ?? 20;
       const type = `ast:${cap.name}`;
