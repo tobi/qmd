@@ -148,6 +148,67 @@ export function splitGlobMask(mask: string): string[] {
   return parts.length > 0 ? parts : [mask];
 }
 
+/**
+ * The other Unicode normalization forms of a glob pattern, if any.
+ *
+ * Patterns are usually typed in NFC, while file names on macOS are often NFD.
+ * Patterns with a `[...]` class are left alone: decomposing `[é]` would turn
+ * it into a class that also matches a plain `e`.
+ */
+function globNormalizationVariants(pattern: string): string[] {
+  if (pattern.includes("[")) return [];
+  return [...new Set([pattern.normalize("NFC"), pattern.normalize("NFD")])].filter(p => p !== pattern);
+}
+
+/**
+ * List a collection's files, matching mask and ignore patterns regardless of
+ * the Unicode normalization form of the names on disk. Returned paths are not
+ * normalized, so they can be opened on normalization-sensitive filesystems.
+ */
+export async function globCollectionFiles(collectionPath: string, mask: string, ignore: string[]): Promise<string[]> {
+  const patterns = splitGlobMask(mask);
+  const negated = patterns.filter(p => p.startsWith("!"));
+  const allNegated = [...negated, ...negated.flatMap(globNormalizationVariants)];
+  const positive = patterns.filter(p => !p.startsWith("!"));
+  const options = {
+    cwd: collectionPath,
+    onlyFiles: true,
+    followSymbolicLinks: false,
+    dot: false,
+    ignore: [...ignore, ...ignore.flatMap(globNormalizationVariants)],
+  };
+
+  const files: string[] = await fastGlob([...positive, ...allNegated], options);
+  const variants = positive.flatMap(globNormalizationVariants);
+  if (variants.length === 0) return files;
+
+  // On a normalization-insensitive filesystem (APFS) `é/*.md` opens the same
+  // directory in either form, so one file can come back under two spellings.
+  // Keep the first; two files that only differ in form are both kept.
+  const fileId = (file: string): string => {
+    const { dev, ino } = statSync(resolve(collectionPath, file), { bigint: true });
+    return `${dev}:${ino}`;
+  };
+  const byNfc = new Map<string, string[]>();
+  for (const file of files) {
+    const key = file.normalize("NFC");
+    byNfc.set(key, [...(byNfc.get(key) ?? []), file]);
+  }
+  for (const file of await fastGlob([...variants, ...allNegated], options)) {
+    const key = file.normalize("NFC");
+    const known = byNfc.get(key) ?? [];
+    if (known.includes(file)) continue;
+    try {
+      if (known.length > 0 && known.map(fileId).includes(fileId(file))) continue;
+    } catch {
+      // Unreadable now: keep it and let the scan report it as skipped.
+    }
+    byNfc.set(key, [...known, file]);
+    files.push(file);
+  }
+  return files;
+}
+
 export const DEFAULT_MULTI_GET_MAX_BYTES = 64 * 1024; // 64KB
 
 /**
@@ -2228,13 +2289,7 @@ async function reindexCollectionIn(
     };
   }
 
-  const allFiles: string[] = await fastGlob(splitGlobMask(globPattern), {
-    cwd: collectionPath,
-    onlyFiles: true,
-    followSymbolicLinks: false,
-    dot: false,
-    ignore: allIgnore,
-  });
+  const allFiles: string[] = await globCollectionFiles(collectionPath, globPattern, allIgnore);
   // Filter hidden files/folders
   const files = allFiles.filter(file => {
     const parts = file.split("/");
@@ -6196,8 +6251,8 @@ function normalizeLookupPathForIgnore(path: string): string {
 }
 
 function matchesIgnoreRule(relativePath: string, rule: string): boolean {
-  const normalizedPath = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
-  const normalizedRule = rule.replace(/\\/g, '/').replace(/^\/+/, '');
+  const normalizedPath = relativePath.replace(/\\/g, '/').replace(/^\/+/, '').normalize('NFC');
+  const normalizedRule = rule.replace(/\\/g, '/').replace(/^\/+/, '').normalize('NFC');
   const isMatch = picomatch(normalizedRule, { dot: true });
   return isMatch(normalizedPath);
 }
