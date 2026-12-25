@@ -4584,6 +4584,14 @@ export function matchFilesByGlob(db: Database, pattern: string): { filepath: str
 // =============================================================================
 
 /**
+ * Rooted NFC form of a context prefix or file path, for comparing the two.
+ * Prefixes are usually typed in NFC; macOS often reports file names in NFD.
+ */
+function toContextMatchPath(path: string): string {
+  return (path.startsWith("/") ? path : `/${path}`).normalize("NFC");
+}
+
+/**
  * Get context for a file path using hierarchical inheritance.
  * Contexts are collection-scoped and inherit from parent directories.
  * For example, context at "/talks" applies to "/talks/2024/keynote.md".
@@ -4609,12 +4617,12 @@ export function getContextForPath(db: Database, collectionName: string, path: st
 
   // Add all matching path contexts (from most general to most specific)
   if (coll.context) {
-    const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+    const normalizedPath = toContextMatchPath(path);
 
     // Collect all matching prefixes
     const matchingContexts: { prefix: string; context: string }[] = [];
     for (const [prefix, context] of Object.entries(coll.context)) {
-      const normalizedPrefix = prefix.startsWith("/") ? prefix : `/${prefix}`;
+      const normalizedPrefix = toContextMatchPath(prefix);
       if (normalizedPath.startsWith(normalizedPrefix)) {
         matchingContexts.push({ prefix: normalizedPrefix, context });
       }
@@ -4696,12 +4704,12 @@ export function getContextForFile(db: Database, filepath: string): string | null
 
   // Add all matching path contexts (from most general to most specific)
   if (coll.context) {
-    const normalizedPath = relativePath.startsWith("/") ? relativePath : `/${relativePath}`;
+    const normalizedPath = toContextMatchPath(relativePath);
 
     // Collect all matching prefixes
     const matchingContexts: { prefix: string; context: string }[] = [];
     for (const [prefix, context] of Object.entries(coll.context)) {
-      const normalizedPrefix = prefix.startsWith("/") ? prefix : `/${prefix}`;
+      const normalizedPrefix = toContextMatchPath(prefix);
       if (normalizedPath.startsWith(normalizedPrefix)) {
         matchingContexts.push({ prefix: normalizedPrefix, context });
       }

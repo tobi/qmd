@@ -1798,15 +1798,17 @@ function listFiles(pathArg?: string): void {
   let params: SQLiteValue[];
 
   if (pathPrefix) {
-    // List files under a specific path
+    // List files under a specific path. The typed prefix is usually NFC, while
+    // macOS often reports file names in NFD, so both forms are tried.
+    const prefixes = [...new Set([pathPrefix, pathPrefix.normalize("NFC"), pathPrefix.normalize("NFD")])];
     query = `
       SELECT d.path, d.title, d.modified_at, LENGTH(ct.doc) as size
       FROM documents d
       JOIN content ct ON d.hash = ct.hash
-      WHERE d.collection = ? AND d.path LIKE ? ESCAPE '#' AND d.active = 1
+      WHERE d.collection = ? AND (${prefixes.map(() => "d.path LIKE ? ESCAPE '#'").join(" OR ")}) AND d.active = 1
       ORDER BY d.path
     `;
-    params = [coll.name, `${escapeLikePattern(pathPrefix)}%`];
+    params = [coll.name, ...prefixes.map(prefix => `${escapeLikePattern(prefix)}%`)];
   } else {
     // List all files in the collection
     query = `
