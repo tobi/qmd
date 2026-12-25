@@ -26,11 +26,26 @@ const WILDCARD_BIND_HOSTS = new Set(["", "0.0.0.0", "::", "[::]", "*"]);
  */
 export function isLoopbackHostname(hostname: string): boolean {
   const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (h === "localhost" || h.endsWith(".localhost")) return true;
+  if (h === "localhost" || (h.endsWith(".localhost") && h.length > ".localhost".length && !h.startsWith("."))) {
+    return true;
+  }
   if (h === "::1" || h === "0:0:0:0:0:0:0:1") return true;
-  // IPv4-mapped IPv6 (::ffff:127.0.0.1) and the whole 127.0.0.0/8 range.
-  const v4 = h.startsWith("::ffff:") ? h.slice(7) : h;
-  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(v4);
+  // IPv4-mapped IPv6 (both dotted ::ffff:127.0.0.1 and WHATWG hex ::ffff:7f00:1)
+  // and the whole 127.0.0.0/8 range.
+  const isMapped = h.startsWith("::ffff:");
+  const v4 = isMapped ? h.slice(7) : h;
+  if (isMapped && /^7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(v4)) return true;
+  const parts = v4.split(".");
+  return (
+    parts.length === 4 &&
+    parts[0] === "127" &&
+    parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255)
+  );
+}
+
+function hasDisallowedOriginParts(url: URL): boolean {
+  if (url.username || url.password || url.search || url.hash) return true;
+  return url.origin === "null" ? url.pathname !== "" : url.pathname !== "/";
 }
 
 /** Parse an `Origin` header into its hostname, or undefined if unusable. */
@@ -38,6 +53,7 @@ function originHostname(origin: string): string | undefined {
   try {
     const url = new URL(origin.trim());
     if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+    if (hasDisallowedOriginParts(url)) return undefined;
     return url.hostname;
   } catch {
     return undefined;
@@ -48,6 +64,7 @@ function originHostname(origin: string): string | undefined {
 function normalizeOrigin(origin: string): string | undefined {
   try {
     const url = new URL(origin.trim());
+    if (hasDisallowedOriginParts(url)) return undefined;
     // WHATWG serializes the origin of every non-special scheme (chrome-extension:,
     // moz-extension:, app:) as the opaque "null", so comparing `.origin` would let an
     // allowlist entry for one browser extension admit every extension. Rebuild the
@@ -64,10 +81,34 @@ function normalizeOrigin(origin: string): string | undefined {
 
 /** Parse a `Host` header (`name`, `name:port`, `[::1]:port`) into a hostname. */
 function hostHeaderHostname(host: string): string | undefined {
+  const trimmed = host.trim();
+  if (!trimmed || /[/\\@#?\s]/.test(trimmed)) return undefined;
   try {
-    return new URL(`http://${host.trim()}`).hostname;
+    const url = new URL(`http://${trimmed}`);
+    if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+      return undefined;
+    }
+    return url.hostname;
   } catch {
     return undefined;
+  }
+}
+
+function normalizeAllowedHost(host: string): string {
+  const trimmed = host.trim().toLowerCase();
+  if (!trimmed) return trimmed;
+  const isBareIpv6 =
+    trimmed.includes(":") &&
+    !trimmed.startsWith("[") &&
+    trimmed.indexOf(":") !== trimmed.lastIndexOf(":");
+  try {
+    const url = new URL(`http://${isBareIpv6 ? `[${trimmed}]` : trimmed}`);
+    if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+      return trimmed;
+    }
+    return url.port ? `${url.hostname}:${url.port}` : url.hostname;
+  } catch {
+    return trimmed;
   }
 }
 
@@ -114,13 +155,13 @@ export function resolveOriginGuard(options: {
   const allowedOrigins = rawOrigins
     .map(o => normalizeOrigin(o))
     .filter((o): o is string => o !== undefined);
-  const allowedHosts = rawHosts.map(h => h.toLowerCase());
+  const allowedHosts = rawHosts.map((h) => normalizeAllowedHost(h));
 
   const bindHost = options.host.trim().toLowerCase();
   const isWildcardBind = WILDCARD_BIND_HOSTS.has(bindHost);
   if (!isWildcardBind && !isLoopbackHostname(bindHost)) {
     // Explicit non-loopback interface: its own address is a legitimate Host.
-    allowedHosts.push(bindHost);
+    allowedHosts.push(normalizeAllowedHost(bindHost));
   }
 
   return {
@@ -160,13 +201,17 @@ export function checkRequestOrigin(
   }
 
   const host = headers.host?.trim();
-  if (guard.enforceHost && host) {
+  if (guard.enforceHost) {
+    if (!host) {
+      return { ok: false, reason: "Missing Host header" };
+    }
     const lowered = host.toLowerCase();
     const hostname = hostHeaderHostname(host);
     const allowed =
-      (hostname !== undefined && isLoopbackHostname(hostname)) ||
-      guard.allowedHosts.includes(lowered) ||
-      (hostname !== undefined && guard.allowedHosts.includes(hostname.toLowerCase()));
+      hostname !== undefined &&
+      (isLoopbackHostname(hostname) ||
+        guard.allowedHosts.includes(lowered) ||
+        guard.allowedHosts.includes(hostname.toLowerCase()));
     if (!allowed) {
       return { ok: false, reason: `Host not allowed: ${host}` };
     }

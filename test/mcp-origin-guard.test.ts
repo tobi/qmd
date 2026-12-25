@@ -32,6 +32,9 @@ describe("isLoopbackHostname", () => {
     "::1",
     "[::1]",
     "::ffff:127.0.0.1",
+    "::ffff:7f00:1",
+    "[::ffff:7f00:1]",
+    "[::ffff:7fff:fffe]",
   ])("accepts %s", (hostname) => {
     expect(isLoopbackHostname(hostname)).toBe(true);
   });
@@ -40,9 +43,12 @@ describe("isLoopbackHostname", () => {
     "evil.example",
     "notlocalhost",
     "localhost.evil.example",
+    ".localhost",
     "127.0.0.1.evil.example",
+    "127.999.0.1",
     "10.0.0.1",
     "::2",
+    "::ffff:7e00:1",
   ])("rejects %s", (hostname) => {
     expect(isLoopbackHostname(hostname)).toBe(false);
   });
@@ -167,6 +173,39 @@ describe("checkRequestOrigin", () => {
     const docker = resolveOriginGuard({ host: "0.0.0.0", env: {} as NodeJS.ProcessEnv });
     expect(checkRequestOrigin({ host: "qmd-container:8181" }, docker).ok).toBe(true);
     expect(checkRequestOrigin({ origin: "https://evil.example", host: "qmd-container:8181" }, docker).ok).toBe(false);
+  });
+
+  test("rejects userinfo, path, query, fragment injection in Origin and Host, and missing Host when enforced", () => {
+    expect(checkRequestOrigin({ host: "evil.example@localhost" }, guard).ok).toBe(false);
+    expect(checkRequestOrigin({ host: "localhost/evil.example" }, guard).ok).toBe(false);
+    expect(checkRequestOrigin({ host: "localhost?evil=1" }, guard).ok).toBe(false);
+    expect(checkRequestOrigin({ host: undefined }, guard).ok).toBe(false);
+    expect(checkRequestOrigin({ origin: "https://evil.example@localhost", host: "localhost:8181" }, guard).ok).toBe(false);
+    expect(checkRequestOrigin({ origin: "https://localhost/evil", host: "localhost:8181" }, guard).ok).toBe(false);
+    expect(checkRequestOrigin({ origin: "https://localhost?evil=1", host: "localhost:8181" }, guard).ok).toBe(false);
+    expect(checkRequestOrigin({ origin: "https://localhost#evil", host: "localhost:8181" }, guard).ok).toBe(false);
+
+    const extGuard = resolveOriginGuard({
+      host: "localhost",
+      allowedOrigins: ["chrome-extension://abc123"],
+      env: {} as NodeJS.ProcessEnv,
+    });
+    expect(checkRequestOrigin({ origin: "chrome-extension://evil@abc123", host: "localhost:8181" }, extGuard).ok).toBe(false);
+    expect(checkRequestOrigin({ origin: "chrome-extension://abc123/path", host: "localhost:8181" }, extGuard).ok).toBe(false);
+  });
+
+  test("accepts IPv4-mapped IPv6 loopback and concrete non-loopback IPv6 bind hosts", () => {
+    expect(
+      checkRequestOrigin(
+        { origin: "http://[::ffff:127.0.0.1]:8181", host: "[::ffff:127.0.0.1]:8181" },
+        guard,
+      ).ok,
+    ).toBe(true);
+
+    const ipv6Guard = resolveOriginGuard({ host: "2001:db8::1", env: {} as NodeJS.ProcessEnv });
+    expect(checkRequestOrigin({ host: "[2001:db8::1]:8181" }, ipv6Guard).ok).toBe(true);
+    expect(checkRequestOrigin({ host: "[2001:db8::1]" }, ipv6Guard).ok).toBe(true);
+    expect(checkRequestOrigin({ host: "[2001:db8::2]:8181" }, ipv6Guard).ok).toBe(false);
   });
 });
 
