@@ -11,7 +11,7 @@ import { openDatabase, loadSqliteVec, isBun } from "../src/db.js";
 import type { Database, SQLiteValue } from "../src/db.js";
 import { unlink, mkdtemp, rmdir, writeFile, rm, mkdir, rename, chmod, readFile, symlink, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import YAML from "yaml";
@@ -3026,6 +3026,49 @@ describe("Reindex Collection", () => {
       SELECT path FROM documents WHERE collection = ? AND active = 1 ORDER BY path
     `).all(collectionName) as { path: string }[];
     expect(paths.map(r => r.path)).toEqual(["X - b.md", "a.md"]);
+  });
+
+  // macOS often stores names in NFD while a typed mask or ignore rule is NFC.
+  describe("Unicode normalization of mask and ignore patterns", () => {
+    const nfc = (s: string) => s.normalize("NFC");
+    const nfd = (s: string) => s.normalize("NFD");
+
+    async function scan(files: string[], mask: string, ignorePatterns: string[] = []): Promise<string[]> {
+      const store = await createTestStore();
+      const dir = await mkdtemp(join(tmpdir(), "qmd-glob-nfd-"));
+      try {
+        for (const file of files) {
+          await mkdir(dirname(join(dir, file)), { recursive: true });
+          await writeFile(join(dir, file), `# ${file}\n\nbody\n`);
+        }
+        await reindexCollection(store, dir, mask, "docs", { ignorePatterns });
+        return (store.db.prepare(`SELECT path FROM documents WHERE active = 1`).all() as { path: string }[])
+          .map(row => row.path).sort();
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+        await cleanupTestDb(store);
+      }
+    }
+
+    test("an NFC mask matches NFD names, and the reverse", async () => {
+      expect(await scan([nfd("독서 노트.md"), "other.md"], nfc("독서*.md"))).toEqual([nfd("독서 노트.md")]);
+      expect(await scan([nfc("독서 노트.md"), "other.md"], nfd("독서*.md"))).toEqual([nfc("독서 노트.md")]);
+      expect(await scan([nfd("Résumé.md"), "a.md"], nfc("a.md,Résumé*.md"))).toEqual([nfd("Résumé.md"), "a.md"].sort());
+    });
+
+    test("an NFC ignore rule excludes NFD directories", async () => {
+      expect(await scan([nfd("비공개/a.md"), "b.md"], "**/*.md", [nfc("비공개/**")])).toEqual(["b.md"]);
+      expect(await scan([nfd("비공개/a.md"), "b.md"], `**/*.md,!${nfc("비공개/**")}`)).toEqual(["b.md"]);
+    });
+
+    test("a directory named in the mask is indexed once", async () => {
+      const paths = await scan([nfd("회의/a.md")], nfc("회의/**/*.md"));
+      expect(paths.map(nfc)).toEqual([nfc("회의/a.md")]);
+    });
+
+    test("character classes are not decomposed", async () => {
+      expect(await scan(["east.md", nfc("été.md")], nfc("[é]*.md"))).toEqual([nfc("été.md")]);
+    });
   });
 
   test("leaves the index unchanged when the collection root is missing", async () => {
