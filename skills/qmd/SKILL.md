@@ -5,7 +5,7 @@ license: MIT
 compatibility: Requires qmd CLI or MCP server. Install via `npm install -g @tobilu/qmd`.
 metadata:
   author: tobi
-  version: "2.3.0"
+  version: "2.9.0"
 allowed-tools: Bash(qmd:*), mcp__qmd__*
 ---
 
