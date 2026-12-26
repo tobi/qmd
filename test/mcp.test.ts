@@ -1235,6 +1235,7 @@ describe.skipIf(!!process.env.CI)("MCP HTTP Transport", () => {
     expect(hit).toBeDefined();
     expect(hit.line).toBe(301);
     expect(hit.snippet).toMatch(/^\d+: @@ -3\d\d,/);
+    expect(hit.snippet).toContain("\n301: UNIQUE_KEYWORD_XYZ marker\n");
   });
 });
 

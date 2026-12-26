@@ -5,7 +5,7 @@
  * JSON, CSV, XML, Markdown, files list, and CLI (colored terminal output).
  */
 
-import { extractSnippet } from "../store.js";
+import { extractSnippet, formatSearchContent } from "../store.js";
 import type { SearchResult, MultiGetResult, DocumentResult } from "../store.js";
 
 // =============================================================================
@@ -47,16 +47,7 @@ export type FormatOptions = {
 // Helper Functions
 // =============================================================================
 
-/**
- * Add line numbers to text content.
- * Each line becomes: "{lineNum}: {content}"
- * @param text The text to add line numbers to
- * @param startLine Optional starting line number (default: 1)
- */
-export function addLineNumbers(text: string, startLine: number = 1): string {
-  const lines = text.split('\n');
-  return lines.map((line, i) => `${startLine + i}: ${line}`).join('\n');
-}
+export { addLineNumbers } from "../store.js";
 
 /**
  * Extract short docid from a full hash (first 6 characters).
@@ -104,13 +95,8 @@ export function searchResultsToJson(
     const snippetInfo = bodyStr
       ? extractSnippet(bodyStr, query, 300, row.chunkPos, undefined, opts.intent)
       : undefined;
-    let body = opts.full ? bodyStr : undefined;
-    let snippet = !opts.full ? snippetInfo?.snippet : undefined;
-
-    if (opts.lineNumbers) {
-      if (body) body = addLineNumbers(body);
-      if (snippet) snippet = addLineNumbers(snippet);
-    }
+    const body = opts.full && bodyStr ? formatSearchContent(bodyStr, opts.lineNumbers) : undefined;
+    const snippet = !opts.full && snippetInfo ? formatSearchContent(snippetInfo, opts.lineNumbers) : undefined;
 
     return {
       docid: `#${row.docid}`,
@@ -137,19 +123,16 @@ export function searchResultsToCsv(
   const header = "docid,score,file,title,context,line,snippet";
   const rows = results.map(row => {
     const bodyStr = row.body || "";
-    const { line, snippet } = extractSnippet(bodyStr, query, 500, row.chunkPos, undefined, opts.intent);
-    let content = opts.full ? bodyStr : snippet;
-    if (opts.lineNumbers && content) {
-      content = addLineNumbers(content);
-    }
+    const snippet = extractSnippet(bodyStr, query, 500, row.chunkPos, undefined, opts.intent);
+    const content = opts.full ? bodyStr : snippet;
     return [
       `#${row.docid}`,
       row.score.toFixed(4),
       escapeCSV(row.displayPath),
       escapeCSV(row.title),
       escapeCSV(row.context || ""),
-      line,
-      escapeCSV(content),
+      snippet.line,
+      escapeCSV(content && formatSearchContent(content, opts.lineNumbers)),
     ].join(",");
   });
   return [header, ...rows].join("\n");
@@ -176,15 +159,10 @@ export function searchResultsToMarkdown(
   return results.map(row => {
     const heading = row.title || row.displayPath;
     const bodyStr = row.body || "";
-    let content: string;
-    if (opts.full) {
-      content = bodyStr;
-    } else {
-      content = extractSnippet(bodyStr, query, 500, row.chunkPos, undefined, opts.intent).snippet;
-    }
-    if (opts.lineNumbers) {
-      content = addLineNumbers(content);
-    }
+    const content = formatSearchContent(
+      opts.full ? bodyStr : extractSnippet(bodyStr, query, 500, row.chunkPos, undefined, opts.intent),
+      opts.lineNumbers,
+    );
     const fileLine = `**file:** \`${row.displayPath}\`\n`;
     const contextLine = row.context ? `**context:** ${row.context}\n` : "";
     return `---\n# ${heading}\n\n${fileLine}**docid:** \`#${row.docid}\`\n${contextLine}\n${content}\n`;
@@ -202,10 +180,10 @@ export function searchResultsToXml(
   const items = results.map(row => {
     const titleAttr = row.title ? ` title="${escapeXml(row.title)}"` : "";
     const bodyStr = row.body || "";
-    let content = opts.full ? bodyStr : extractSnippet(bodyStr, query, 500, row.chunkPos, undefined, opts.intent).snippet;
-    if (opts.lineNumbers) {
-      content = addLineNumbers(content);
-    }
+    const content = formatSearchContent(
+      opts.full ? bodyStr : extractSnippet(bodyStr, query, 500, row.chunkPos, undefined, opts.intent),
+      opts.lineNumbers,
+    );
     const contextAttr = row.context ? ` context="${escapeXml(row.context)}"` : "";
     return `<file docid="#${row.docid}" name="${escapeXml(row.displayPath)}"${titleAttr}${contextAttr}>\n${escapeXml(content)}\n</file>`;
   });

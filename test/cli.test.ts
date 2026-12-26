@@ -2141,6 +2141,17 @@ describe("search output formats", () => {
     await runQmd(["context", "add", `qmd://${collName}/`, "Test fixtures for QMD"], { dbPath: localDbPath, configDir: localConfigDir });
   });
 
+  test("search --line-numbers uses source lines for the match and its context", async () => {
+    const { stdout, exitCode } = await runQmd(
+      ["search", "multiple", "--json", "--line-numbers"],
+      { dbPath: localDbPath, configDir: localConfigDir }
+    );
+    expect(exitCode).toBe(0);
+    const hit = JSON.parse(stdout).find((row: { file: string }) => row.file.endsWith("/test1.md"));
+    expect(hit.line).toBe(5);
+    expect(hit.snippet).toContain("\n5: It has multiple lines for testing line numbers.\n6: Line 6 is here.");
+  });
+
   test("search --json includes qmd:// path, docid, and context", async () => {
     const { stdout, exitCode } = await runQmd(["search", "test", "--json", "-n", "1"], { dbPath: localDbPath, configDir: localConfigDir });
     expect(exitCode).toBe(0);

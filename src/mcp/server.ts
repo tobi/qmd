@@ -40,7 +40,7 @@ import { getConfigPath, loadConfig } from "../collections.js";
 import { DEFAULT_EMBED_MODEL_URI, DEFAULT_GENERATE_MODEL_URI, DEFAULT_RERANK_MODEL_URI } from "../llm.js";
 import { decideLocalConfigGate, type SensitiveSnapshot } from "../trust.js";
 import { formatMetadataKeySummaries } from "../metadata-format.js";
-import { enableProductionMode } from "../store.js";
+import { enableProductionMode, formatSearchContent } from "../store.js";
 import { checkRequestOrigin, resolveOriginGuard } from "./origin-guard.js";
 
 // =============================================================================
@@ -486,7 +486,7 @@ Intent-aware lex (C++ performance, not sports):
         || "";
 
       const filtered: SearchResultItem[] = results.map(r => {
-        const { line, snippet } = extractSnippet(r.body, primaryQuery, 300, r.bestChunkPos, r.bestChunk.length, intent);
+        const snippet = extractSnippet(r.body, primaryQuery, 300, r.bestChunkPos, r.bestChunk.length, intent);
         return {
           docid: `#${r.docid}`,
           file: r.displayPath,
@@ -494,8 +494,8 @@ Intent-aware lex (C++ performance, not sports):
           score: Math.round(r.score * 100) / 100,
           context: r.context,
           ...(Object.keys(r.metadata).length > 0 ? { metadata: r.metadata } : {}),
-          line,
-          snippet: addLineNumbers(snippet, line),
+          line: snippet.line,
+          snippet: formatSearchContent(snippet, true),
         };
       });
 
@@ -2164,7 +2164,7 @@ export async function startMcpHttpServer(
           || searches[0]?.query || "";
 
         const formatted = results.map(r => {
-          const { line, snippet } = extractSnippet(r.body, String(primaryQuery), 300, r.bestChunkPos, r.bestChunk.length, typeof params.intent === "string" ? params.intent : undefined);
+          const snippet = extractSnippet(r.body, String(primaryQuery), 300, r.bestChunkPos, r.bestChunk.length, typeof params.intent === "string" ? params.intent : undefined);
           return {
             docid: `#${r.docid}`,
             file: `qmd://${encodeQmdPath(r.displayPath)}`,
@@ -2172,8 +2172,8 @@ export async function startMcpHttpServer(
             score: Math.round(r.score * 100) / 100,
             context: r.context,
             ...(Object.keys(r.metadata).length > 0 ? { metadata: r.metadata } : {}),
-            line,
-            snippet: addLineNumbers(snippet, line),
+            line: snippet.line,
+            snippet: formatSearchContent(snippet, true),
           };
         });
 
