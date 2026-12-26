@@ -32,6 +32,7 @@ import {
   enableProductionMode,
   searchFTS,
   extractSnippet,
+  formatSearchContent,
   getContextForFile,
   getContextForPath,
   listCollections,
@@ -2838,12 +2839,8 @@ function outputResults(results: OutputRow[], query: string, opts: OutputOptions)
     const output = filtered.map(row => {
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : undefined);
       const snippetInfo = extractSnippet(row.body, query, 300, row.chunkPos, row.chunkLen, opts.intent);
-      let body = opts.full ? row.body : undefined;
-      let snippet = !opts.full ? snippetInfo.snippet : undefined;
-      if (opts.lineNumbers) {
-        if (body) body = addLineNumbers(body);
-        if (snippet) snippet = addLineNumbers(snippet);
-      }
+      const body = opts.full && row.body ? formatSearchContent(row.body, opts.lineNumbers) : undefined;
+      const snippet = !opts.full ? formatSearchContent(snippetInfo, opts.lineNumbers) : undefined;
       // With --full-path, omit docid (the on-disk path is the identifier) —
       // unless the path could not be resolved, in which case it is all the
       // caller has.
@@ -2880,7 +2877,8 @@ function outputResults(results: OutputRow[], query: string, opts: OutputOptions)
     for (let i = 0; i < filtered.length; i++) {
       const row = filtered[i];
       if (!row) continue;
-      const { line, snippet } = extractSnippet(row.body, query, 500, row.chunkPos, row.chunkLen, opts.intent);
+      const snippetInfo = extractSnippet(row.body, query, 500, row.chunkPos, row.chunkLen, opts.intent);
+      const { line, snippet } = snippetInfo;
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : undefined);
 
       // Line 1: filepath with docid
@@ -2950,8 +2948,7 @@ function outputResults(results: OutputRow[], query: string, opts: OutputOptions)
       console.log();
 
       // Snippet with highlighting (diff-style header included)
-      const content = opts.full ? row.body : snippet;
-      const displayContent = opts.lineNumbers ? addLineNumbers(content, opts.full ? 1 : line) : content;
+      const displayContent = formatSearchContent(opts.full ? row.body : snippetInfo, opts.lineNumbers);
       const highlighted = highlightTerms(displayContent, query);
       console.log(highlighted);
 
@@ -2965,10 +2962,10 @@ function outputResults(results: OutputRow[], query: string, opts: OutputOptions)
       const visiblePath = displayPathFor(row);
       const heading = row.title || visiblePath;
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : undefined);
-      let content = opts.full ? row.body : extractSnippet(row.body, query, 500, row.chunkPos, row.chunkLen, opts.intent).snippet;
-      if (opts.lineNumbers) {
-        content = addLineNumbers(content);
-      }
+      const content = formatSearchContent(
+        opts.full ? row.body : extractSnippet(row.body, query, 500, row.chunkPos, row.chunkLen, opts.intent),
+        opts.lineNumbers,
+      );
       const fileLine = `**file:** \`${visiblePath}\`\n`;
       // With --full-path the on-disk path is the identifier; drop the docid
       // line unless this row had no path to show.
@@ -2981,10 +2978,10 @@ function outputResults(results: OutputRow[], query: string, opts: OutputOptions)
       const titleAttr = row.title ? ` title="${row.title.replace(/"/g, '&quot;')}"` : "";
       const contextAttr = row.context ? ` context="${row.context.replace(/"/g, '&quot;')}"` : "";
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : "");
-      let content = opts.full ? row.body : extractSnippet(row.body, query, 500, row.chunkPos, row.chunkLen, opts.intent).snippet;
-      if (opts.lineNumbers) {
-        content = addLineNumbers(content);
-      }
+      const content = formatSearchContent(
+        opts.full ? row.body : extractSnippet(row.body, query, 500, row.chunkPos, row.chunkLen, opts.intent),
+        opts.lineNumbers,
+      );
       const docidAttr = showDocid(row) ? ` docid="#${docid}"` : "";
       console.log(`<file${docidAttr} name="${displayPathFor(row)}"${titleAttr}${contextAttr}>\n${content}\n</file>\n`);
     }
@@ -2995,15 +2992,11 @@ function outputResults(results: OutputRow[], query: string, opts: OutputOptions)
     // (multi-get's CSV already emits the docid column unconditionally.)
     console.log("docid,score,file,title,context,line,snippet");
     for (const row of filtered) {
-      const { line, snippet } = extractSnippet(row.body, query, 500, row.chunkPos, row.chunkLen, opts.intent);
-      let content = opts.full ? row.body : snippet;
-      if (opts.lineNumbers) {
-        content = addLineNumbers(content, opts.full ? 1 : line);
-      }
+      const snippet = extractSnippet(row.body, query, 500, row.chunkPos, row.chunkLen, opts.intent);
+      const content = formatSearchContent(opts.full ? row.body : snippet, opts.lineNumbers);
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : "");
-      const snippetText = content || "";
       const path = escapeCSV(displayPathFor(row));
-      const tail = `${path},${escapeCSV(row.title || "")},${escapeCSV(row.context || "")},${line},${escapeCSV(snippetText)}`;
+      const tail = `${path},${escapeCSV(row.title || "")},${escapeCSV(row.context || "")},${snippet.line},${escapeCSV(content)}`;
       const docidField = (docid && showDocid(row)) ? `#${docid}` : "";
       console.log(`${docidField},${row.score.toFixed(4)},${tail}`);
     }

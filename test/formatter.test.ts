@@ -87,6 +87,13 @@ function makeMultiGetFile(overrides: Partial<MultiGetFile & { skipped: false }> 
 // Search Results: Context in Every Format
 // =============================================================================
 
+test.each(["json", "csv", "md", "xml"] as const)("numbered %s snippets can start at line one", (format) => {
+  const row = makeSearchResult({ body: "keynote\nnext" });
+  const output = formatSearchResults([row], format, { query: "keynote", lineNumbers: true });
+  const content = format === "json" ? JSON.parse(output)[0].snippet : output;
+  expect(content).toContain("\n1: keynote\n2: next");
+});
+
 describe("search results include context in all formats", () => {
   const results = [makeSearchResult()];
 

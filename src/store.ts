@@ -6849,6 +6849,18 @@ export function addLineNumbers(text: string, startLine: number = 1): string {
   return lines.map((line, i) => `${startLine + i}: ${line}`).join('\n');
 }
 
+/** Number a full document or the visible source lines of a search snippet. */
+export function formatSearchContent(content: string | SnippetResult, lineNumbers = false): string {
+  if (typeof content === "string") return lineNumbers ? addLineNumbers(content) : content;
+  const { snippet, line, linesBefore } = content;
+  if (!lineNumbers) return snippet;
+
+  // The diff header names the hit, but isn't a source line. The body can
+  // start before the hit when the snippet includes leading context.
+  const bodyStart = snippet.indexOf("\n") + 1;
+  return `${line}: ${snippet.slice(0, bodyStart)}${addLineNumbers(snippet.slice(bodyStart), linesBefore + 1)}`;
+}
+
 // =============================================================================
 // Shared search orchestration
 //
