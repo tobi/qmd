@@ -86,6 +86,15 @@ function normalizeCollectionNames(collections?: string[]): string[] | undefined 
   return collections?.map(name => name.trim());
 }
 
+function readHttpCollectionNames(value: unknown): { collections?: string[]; error?: string } {
+  if (value === undefined) return {};
+  if (!Array.isArray(value)) return { error: "Invalid field: collections (must be an array)" };
+  if (!value.every(name => typeof name === "string")) {
+    return { error: "Invalid field: collections (must contain only strings)" };
+  }
+  return { collections: normalizeCollectionNames(value) };
+}
+
 /** Check explicit collection names against the live index without counting documents. */
 function getCollectionFilterError(store: QMDStore, collections?: string[]): string | undefined {
   const unknown = collections?.find(name => !name || !store.internal.getCollectionByName(name));
@@ -2154,9 +2163,8 @@ export async function startMcpHttpServer(
           restFilter = filterValidation.filter;
         }
 
-        const rawCollections = Array.isArray(params.collections) ? params.collections.map(String) : undefined;
-        const collections = normalizeCollectionNames(rawCollections);
-        const collectionError = getCollectionFilterError(store, collections);
+        const { collections, error } = readHttpCollectionNames(params.collections);
+        const collectionError = error ?? getCollectionFilterError(store, collections);
         if (collectionError) {
           nodeRes.writeHead(400, { "Content-Type": "application/json" });
           nodeRes.end(JSON.stringify({ error: collectionError }));
@@ -2262,9 +2270,10 @@ export async function startMcpHttpServer(
           return;
         }
 
-        if (params.collections !== undefined && !Array.isArray(params.collections)) {
+        const { collections, error } = readHttpCollectionNames(params.collections);
+        if (error) {
           nodeRes.writeHead(400, { "Content-Type": "application/json" });
-          nodeRes.end(JSON.stringify({ error: "Invalid field: collections (must be an array)" }));
+          nodeRes.end(JSON.stringify({ error }));
           return;
         }
 
@@ -2276,7 +2285,6 @@ export async function startMcpHttpServer(
           return;
         }
 
-        const collections = normalizeCollectionNames(params.collections?.map(String));
         const collectionError = getCollectionFilterError(store, collections);
         if (collectionError) {
           nodeRes.writeHead(400, { "Content-Type": "application/json" });

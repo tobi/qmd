@@ -5,7 +5,7 @@
 ### Fixed
 
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
-- Report unknown collection names as errors in MCP and HTTP search and metadata requests (#1141).
+- Report unknown collection names as errors in MCP and HTTP search and metadata requests, and reject HTTP collection filters that are not arrays of strings (#1141).
 
 ## [2.9.0] - 2026-11-17
 

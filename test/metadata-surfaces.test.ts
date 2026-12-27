@@ -424,6 +424,20 @@ describe("MCP and HTTP metadata filter", () => {
     expect(json.error).toBe("Collection not found: missing");
   });
 
+  test.each(["/query", "/search", "/metadata"])("POST %s rejects a non-array collection argument", async (path) => {
+    const args = path === "/metadata" ? {} : { searches: [{ type: "lex", query: "http keyword" }], rerank: false };
+    const { status, json } = await postJson(path, { ...args, collections: "docs" });
+    expect(status).toBe(400);
+    expect(json.error).toBe("Invalid field: collections (must be an array)");
+  });
+
+  test.each(["/query", "/search", "/metadata"])("POST %s rejects non-string collection entries", async (path) => {
+    const args = path === "/metadata" ? {} : { searches: [{ type: "lex", query: "http keyword" }], rerank: false };
+    const { status, json } = await postJson(path, { ...args, collections: [["docs"]] });
+    expect(status).toBe(400);
+    expect(json.error).toBe("Invalid field: collections (must contain only strings)");
+  });
+
   test("MCP and REST query accept an empty registered collection", async () => {
     const args = { searches: [{ type: "lex", query: "http keyword" }], rerank: false, collections: ["empty"] };
     const mcp = await callQueryTool(args);
@@ -613,10 +627,6 @@ describe("MCP and HTTP metadata filter", () => {
     const fractionalOffset = await postJson("/metadata", { keyOffset: 1.5 });
     expect(fractionalOffset.status).toBe(400);
     expect(fractionalOffset.json.error).toBe("Invalid keyOffset: expected a non-negative integer, received 1.5");
-
-    const stringCollections = await postJson("/metadata", { collections: "docs" });
-    expect(stringCollections.status).toBe(400);
-    expect(stringCollections.json.error).toBe("Invalid field: collections (must be an array)");
 
     const unsafeLimit = await postJson("/metadata", { keyLimit: 1e30 });
     expect(unsafeLimit.status).toBe(400);
