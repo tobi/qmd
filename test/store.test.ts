@@ -3817,6 +3817,26 @@ describe("Collection-scoped keyword search", () => {
     }
   });
 
+  test("structured and hybrid searches can return more than 20 hits from one leg", async () => {
+    const store = await createTestStore();
+    try {
+      await crowdedCollections(store, 30);
+      store.expandQuery = async () => [];
+      const options = { limit: 25, skipRerank: true };
+      const searches = [{ type: "lex" as const, query: "zebra" }];
+      const expected = store.searchFTS("zebra", 25).map(r => r.filepath);
+      expect(expected).toHaveLength(25);
+
+      const structured = await structuredSearch(store, searches, options);
+      const hybrid = await hybridQuery(store, "zebra", options);
+      expect(structured.map(r => r.file)).toEqual(expected);
+      expect(hybrid.map(r => r.file)).toEqual(expected);
+      expect(await structuredSearch(store, searches, { ...options, candidateLimit: 22 })).toHaveLength(22);
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
   test("structuredSearch over two crowded-out collections returns a match from each", async () => {
     const store = await createTestStore();
     try {
@@ -6278,6 +6298,14 @@ describe("Embedding batching", () => {
 
       expect(vecQueries).toEqual(["user query", "semantic sentence", "hypothetical snippet"]);
       expect(vecQueries).not.toContain("keyword terms");
+      expect(searchFtsSpy.mock.calls.map((call: unknown[]) => call[1])).toEqual([20, 20]);
+      expect(searchVecSpy.mock.calls.map((call: unknown[]) => call[2])).toEqual([20, 20, 20]);
+
+      searchFtsSpy.mockClear();
+      searchVecSpy.mockClear();
+      await hybridQuery(store, "user query", { limit: 30, candidateLimit: 25, skipRerank: true });
+      expect(searchFtsSpy.mock.calls.map((call: unknown[]) => call[1])).toEqual([25, 25]);
+      expect(searchVecSpy.mock.calls.map((call: unknown[]) => call[2])).toEqual([25, 25, 25]);
     } finally {
       await cleanupTestDb(store);
     }
@@ -6301,7 +6329,7 @@ describe("Embedding batching", () => {
 
     try {
       await structuredSearch(store, [{ type: "vec", query: "structured query" }], {
-        limit: 5,
+        limit: 25,
         minScore: 0,
         skipRerank: true,
       });
@@ -6310,6 +6338,7 @@ describe("Embedding batching", () => {
       expect(searchVecSpy).toHaveBeenCalledTimes(1);
       expect(searchVecSpy.mock.calls[0]?.[0]).toBe("structured query");
       expect(searchVecSpy.mock.calls[0]?.[1]).toBe(model);
+      expect(searchVecSpy.mock.calls[0]?.[2]).toBe(25);
       expect(searchVecSpy.mock.calls[0]?.[5]).toEqual([1, 2, 3]);
     } finally {
       await cleanupTestDb(store);
