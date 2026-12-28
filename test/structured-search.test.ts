@@ -702,6 +702,31 @@ describe("structuredSearch collection scope", () => {
     }
   });
 
+  for (const type of ["vec", "hyde"] as const) {
+    test(`RRF respects a leading ${type} search even though FTS runs first`, async () => {
+      const embedModel = "scope-embed-model";
+      store.ensureVecTable(3);
+      store.llm = {
+        embedModelName: embedModel,
+        embedBatch: async () => [{ embedding: [1, 0, 0], model: embedModel }],
+      } as any;
+      addDocument("alpha", "semantic.md", "A semantic match");
+      addDocument("alpha", "keyword.md", "quokkascope");
+      store.insertEmbedding("hash-alpha-semantic.md", 0, 0, new Float32Array([1, 0, 0]), embedModel, new Date().toISOString());
+
+      const semantic: ExpandedQuery = { type, query: "related ideas" };
+      const lex: ExpandedQuery = { type: "lex", query: "quokkascope" };
+      const options = { skipRerank: true, explain: true, candidateLimit: 1 };
+      const [first] = await structuredSearch(store, [semantic, lex], options);
+      expect(first?.displayPath).toBe("alpha/semantic.md");
+      expect(first?.explain?.rrf.contributions[0]).toMatchObject({ listIndex: 0, queryType: type, weight: 2 });
+
+      const [reversed] = await structuredSearch(store, [lex, semantic], options);
+      expect(reversed?.displayPath).toBe("alpha/keyword.md");
+      expect(reversed?.explain?.rrf.contributions[0]).toMatchObject({ listIndex: 0, queryType: "lex", weight: 2 });
+    });
+  }
+
   test("an empty collection list searches every collection", async () => {
     addDocument("alpha", "a.md", "# A\n\nquokkascope in alpha");
     addDocument("beta", "b.md", "# B\n\nquokkascope in beta");
