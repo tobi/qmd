@@ -6941,6 +6941,13 @@ export function getHybridRrfWeights(rankedListMeta: RankedListMeta[]): number[] 
   return rankedListMeta.map(meta => meta.queryType === "original" ? 2.0 : 1.0);
 }
 
+// Preserve the usual fusion window, but let a single leg fill larger requests
+// without fetching beyond the candidate budget for those extra hits.
+function retrievalDepth(limit: number, candidateLimit: number): number {
+  const requested = Math.min(limit, candidateLimit);
+  return Number.isFinite(requested) ? Math.max(20, Math.floor(requested)) : 20;
+}
+
 /**
  * Hybrid search: BM25 + vector + query expansion + RRF + chunked reranking.
  *
@@ -6964,6 +6971,7 @@ export async function hybridQuery(
   const limit = options?.limit ?? 10;
   const minScore = options?.minScore ?? 0;
   const candidateLimit = options?.candidateLimit ?? RERANK_CANDIDATE_LIMIT;
+  const depth = retrievalDepth(limit, candidateLimit);
   const collection = options?.collection;
   const filter = options?.filter;
   const explain = options?.explain ?? false;
@@ -6983,7 +6991,7 @@ export async function hybridQuery(
   // Pass collection and metadata filter directly into FTS query (filter at
   // SQL level, not post-hoc) — the strong-signal decision must be based only
   // on eligible documents.
-  const initialFts = store.searchFTS(query, 20, collection, filter);
+  const initialFts = store.searchFTS(query, depth, collection, filter);
   const topScore = initialFts[0]?.score ?? 0;
   const secondScore = initialFts[1]?.score ?? 0;
   const hasStrongSignal = !intent && initialFts.length > 0
@@ -7023,7 +7031,7 @@ export async function hybridQuery(
   // 3a: Run FTS for all lex expansions right away (no LLM needed)
   for (const q of expanded) {
     if (q.type === 'lex') {
-      const ftsResults = store.searchFTS(q.query, 20, collection, filter);
+      const ftsResults = store.searchFTS(q.query, depth, collection, filter);
       if (ftsResults.length > 0) {
         for (const r of ftsResults) docidMap.set(r.filepath, r.docid);
         rankedLists.push(ftsResults.map(r => ({
@@ -7065,7 +7073,7 @@ export async function hybridQuery(
       if (!embedding) continue;
 
       const vecResults = await store.searchVec(
-        vecQueries[i]!.text, embedModel, 20, collection,
+        vecQueries[i]!.text, embedModel, depth, collection,
         undefined, embedding, filter
       );
       signal?.throwIfAborted();
@@ -7401,6 +7409,7 @@ export async function structuredSearch(
   const limit = options?.limit ?? 10;
   const minScore = options?.minScore ?? 0;
   const candidateLimit = options?.candidateLimit ?? RERANK_CANDIDATE_LIMIT;
+  const depth = retrievalDepth(limit, candidateLimit);
   const explain = options?.explain ?? false;
   const intent = options?.intent;
   const skipRerank = options?.skipRerank ?? false;
@@ -7442,7 +7451,7 @@ export async function structuredSearch(
   // Step 1: Run FTS for all lex searches (sync, instant)
   for (const search of searches) {
     if (search.type === 'lex') {
-      const ftsResults = store.searchFTS(search.query, 20, collections, filter);
+      const ftsResults = store.searchFTS(search.query, depth, collections, filter);
       if (ftsResults.length > 0) {
         for (const r of ftsResults) docidMap.set(r.filepath, r.docid);
         rankedLists.push(ftsResults.map(r => ({
@@ -7482,7 +7491,7 @@ export async function structuredSearch(
         if (!embedding) continue;
 
         const vecResults = await store.searchVec(
-          vecSearches[i]!.query, embedModel, 20, collections,
+          vecSearches[i]!.query, embedModel, depth, collections,
           undefined, embedding, filter
         );
         signal?.throwIfAborted();
