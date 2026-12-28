@@ -7439,36 +7439,22 @@ export async function structuredSearch(
   // (undefined = all). searchFTS/searchVec merge per-collection results by score,
   // so the RRF weight below boosts the first search, not the first collection.
 
-  // Step 1: Run FTS for all lex searches (sync, instant)
-  for (const search of searches) {
-    if (search.type === 'lex') {
-      const ftsResults = store.searchFTS(search.query, 20, collections, filter);
-      if (ftsResults.length > 0) {
-        for (const r of ftsResults) docidMap.set(r.filepath, r.docid);
-        rankedLists.push(ftsResults.map(r => ({
-          file: r.filepath, displayPath: r.displayPath,
-          title: r.title, body: r.body || "", score: r.score,
-        })));
-        rankedListMeta.push({
-          source: "fts",
-          queryType: "lex",
-          query: search.query,
-        });
-      }
+  // Execute by backend, but keep each result list in its caller-supplied slot.
+  const slots: { search: ExpandedQuery; results?: SearchResult[] }[] = searches.map(search => ({ search }));
+  for (const slot of slots) {
+    if (slot.search.type === 'lex') {
+      slot.results = store.searchFTS(slot.search.query, 20, collections, filter);
     }
   }
 
   // Step 2: Batch embed and run vector searches for vec/hyde
   if (hasVectors) {
-    const vecSearches = searches.filter(
-      (s): s is ExpandedQuery & { type: 'vec' | 'hyde' } =>
-        s.type === 'vec' || s.type === 'hyde'
-    );
+    const vecSearches = slots.filter(({ search }) => search.type === 'vec' || search.type === 'hyde');
     if (vecSearches.length > 0) {
       const llm = getLlm(store);
       const embedModel = llm.embedModelName;
       assertRemoteEmbeddingBoundary(store.db, embedModel, collections, filter);
-      const textsToEmbed = vecSearches.map(s => formatQueryForEmbedding(s.query, embedModel));
+      const textsToEmbed = vecSearches.map(({ search }) => formatQueryForEmbedding(search.query, embedModel));
       hooks?.onEmbedStart?.(textsToEmbed.length);
       const embedStart = Date.now();
       signal?.throwIfAborted();
@@ -7481,25 +7467,29 @@ export async function structuredSearch(
         const embedding = embeddings[i]?.embedding;
         if (!embedding) continue;
 
-        const vecResults = await store.searchVec(
-          vecSearches[i]!.query, embedModel, 20, collections,
+        const slot = vecSearches[i]!;
+        slot.results = await store.searchVec(
+          slot.search.query, embedModel, 20, collections,
           undefined, embedding, filter
         );
         signal?.throwIfAborted();
-        if (vecResults.length > 0) {
-          for (const r of vecResults) docidMap.set(r.filepath, r.docid);
-          rankedLists.push(vecResults.map(r => ({
-            file: r.filepath, displayPath: r.displayPath,
-            title: r.title, body: r.body || "", score: r.score,
-          })));
-          rankedListMeta.push({
-            source: "vec",
-            queryType: vecSearches[i]!.type,
-            query: vecSearches[i]!.query,
-          });
-        }
       }
     }
+  }
+
+  // Keep the first non-empty list's boost and its explain trace in sync.
+  for (const { search, results } of slots) {
+    if (!results?.length) continue;
+    for (const r of results) docidMap.set(r.filepath, r.docid);
+    rankedLists.push(results.map(r => ({
+      file: r.filepath, displayPath: r.displayPath,
+      title: r.title, body: r.body || "", score: r.score,
+    })));
+    rankedListMeta.push({
+      source: search.type === "lex" ? "fts" : "vec",
+      queryType: search.type,
+      query: search.query,
+    });
   }
 
   if (rankedLists.length === 0) return [];
