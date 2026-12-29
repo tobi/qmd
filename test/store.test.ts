@@ -6590,6 +6590,86 @@ describe("Embedding batching", () => {
     }
   });
 
+  test("appending to a document only sends changed chunks to the embedding model", async () => {
+    const store = await createTestStore();
+    const llm = createFakeEmbedLlm();
+    store.llm = llm as any;
+    const dir = await mkdtemp(join(testDir, "append-"));
+    const log = Array.from({ length: 400 }, (_, i) => "entry " + i + ": another line in the log\n").join("");
+    const update = async (body: string) => {
+      await writeFile(join(dir, "log.md"), body);
+      await reindexCollection(store, dir, "**/*.md", "docs");
+      cleanupOrphanedVectors(store.db);
+      llm.embedBatchCalls.length = 0;
+      llm.embedCalls.length = 0;
+    };
+    try {
+      await update("# Log\n\n" + log);
+      await generateEmbeddings(store);
+      const original = llm.embedBatchCalls.flat();
+      expect(original.length).toBeGreaterThan(2);
+
+      await update("# Log\n\n" + log + "draft\n");
+      await update("# Log\n\n" + log + "last line\n");
+      expect(store.getHashesNeedingEmbedding()).toBe(1);
+      expect(await store.searchVec("ignored", "test-model", 5, "docs", undefined, [1, 2, 3])).toEqual([]);
+      const result = await generateEmbeddings(store);
+      const changed = llm.embedBatchCalls.flat();
+      expect(changed.length).toBeGreaterThan(0);
+      expect(changed.length).toBeLessThan(original.length);
+      expect(changed.every(text => !original.includes(text))).toBe(true);
+      expect(llm.embedCalls.some(call => original.includes(call.text))).toBe(false);
+      expect(result.errors).toBe(0);
+      expect(store.getHashesNeedingEmbedding()).toBe(0);
+      expect(store.db.prepare("SELECT COUNT(*) AS n FROM previous_embeddings").get()).toEqual({ n: 0 });
+
+      await update("# Log\n\n" + log + "last line\nnext line\n");
+      await generateEmbeddings(store, { force: true });
+      const full = llm.embedBatchCalls.flat();
+      expect(full).toContain(original[0]!);
+      expect(full).toHaveLength(original.length);
+      expect(store.db.prepare("SELECT COUNT(*) AS n FROM previous_embeddings").get()).toEqual({ n: 0 });
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("a failed remote append stays pending and only reuses vectors from the same model", async () => {
+    const store = await createTestStore();
+    const { db } = store;
+    const llm = createFakeEmbedLlm();
+    store.llm = llm as any;
+    const model = "remote-openai:test/one";
+    const body = "# Log\n\n" + "a line in a long transcript\n".repeat(500);
+    try {
+      const id = await insertTestDocument(db, "docs", { body });
+      const original = await generateEmbeddings(store, { model });
+      expect(original.chunksEmbedded).toBeGreaterThan(2);
+      const hash = await hashContent(body + "new line\n");
+      const now = new Date().toISOString();
+      insertContent(db, hash, body + "new line\n", now);
+      store.updateDocument(id, "Log", hash, now);
+      cleanupOrphanedVectors(db);
+
+      const embedBatch = llm.embedBatch;
+      llm.embedBatch = async () => [];
+      const partial = await generateEmbeddings(store, { model });
+      expect(partial.errors).toBe(1);
+      expect(partial.chunksEmbedded).toBe(0);
+      expect(store.getHashesNeedingEmbedding(model)).toBe(1);
+      expect(db.prepare(`SELECT COUNT(*) AS n FROM ${VEC_TABLE}`).get()).toEqual({ n: 0 });
+
+      llm.embedBatch = embedBatch;
+      llm.embedBatchCalls.length = 0;
+      const retry = await generateEmbeddings(store, { model: "remote-openai:test/two" });
+      expect(retry.errors).toBe(0);
+      expect(llm.embedBatchCalls.flat()).toHaveLength(original.chunksEmbedded);
+      expect(db.prepare("SELECT COUNT(*) AS n FROM previous_embeddings").get()).toEqual({ n: 0 });
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
   test("cleanupOrphanedVectors after re-indexing a changed file removes the stale rows that starve a scoped search", async () => {
     const store = await createTestStore();
     const db = store.db;
