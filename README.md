@@ -808,6 +808,12 @@ qmd embed --max-docs-per-batch 50   # cap docs per embedding batch
 qmd embed --max-batch-mb 64         # cap batch size in MB
 ```
 
+When a long document changes, `qmd update` keeps its last set of vectors out
+of search until `qmd embed` can reuse them. A chunk must match the model and
+its full input, including the title. Older indexes need one normal embedding
+pass on a changed file before its chunks can be reused. `qmd cleanup` drops
+the saved vectors and `qmd embed -f` always computes fresh ones.
+
 **AST-aware chunking** (`--chunk-strategy auto`) uses tree-sitter to chunk code
 files at function, class, and import boundaries instead of arbitrary text
 positions. This produces higher-quality chunks and better search results for

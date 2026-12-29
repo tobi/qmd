@@ -1429,6 +1429,7 @@ function initializeDatabase(db: Database): void {
       pos INTEGER NOT NULL DEFAULT 0,
       model TEXT NOT NULL,
       embed_fingerprint TEXT NOT NULL DEFAULT '',
+      input_hash BLOB,
       total_chunks INTEGER NOT NULL DEFAULT 1,
       embedded_at TEXT NOT NULL,
       PRIMARY KEY (hash, seq)
@@ -1437,6 +1438,17 @@ function initializeDatabase(db: Database): void {
 
   ensureContentVectorsStatusIndex(db);
   createVectorMetadataTables(db);
+
+  // `update` removes the old vectors from search before `embed` knows the
+  // new chunk boundaries. Keep the last inputs off the search path until then.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS previous_embeddings (
+      document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+      input_hash BLOB NOT NULL,
+      embedding BLOB NOT NULL,
+      PRIMARY KEY (document_id, input_hash)
+    ) WITHOUT ROWID
+  `);
 
   // Document metadata — extraction state plus normalized value rows for
   // metadata filtering. Keyed by document identity, not content hash.
@@ -2530,7 +2542,7 @@ type EmbeddingDoc = PendingEmbeddingDoc & {
 type ChunkItem = {
   hash: string;
   path: string;
-  title: string;
+  inputHash: Uint8Array | null;
   text: string;
   seq: number;
   pos: number;
@@ -2562,6 +2574,7 @@ const CONTENT_VECTOR_DESIRED_COLUMNS: { name: string; definition: string }[] = [
   { name: "pos", definition: "INTEGER NOT NULL DEFAULT 0" },
   { name: "model", definition: "TEXT NOT NULL DEFAULT ''" },
   { name: "embed_fingerprint", definition: "TEXT NOT NULL DEFAULT ''" },
+  { name: "input_hash", definition: "BLOB" },
   { name: "total_chunks", definition: "INTEGER NOT NULL DEFAULT 1" },
   { name: "embedded_at", definition: "TEXT NOT NULL DEFAULT ''" },
 ];
@@ -2812,8 +2825,17 @@ async function embedWithIndexLockHeld(
   const totalDocs = docsToEmbed.length;
   const startTime = Date.now();
 
-  // Use store's LlamaCpp or global singleton, wrapped in a session
-  const embedModelUri = model;
+  const previous = !options?.force && db.prepare("SELECT 1 FROM previous_embeddings LIMIT 1").get()
+    ? db.prepare(`
+        SELECT p.embedding FROM documents d JOIN previous_embeddings p ON p.document_id = d.id
+        WHERE d.hash = ? AND d.active = 1 AND p.input_hash = ? LIMIT 1
+      `)
+    : null;
+  const reuse = (chunk: ChunkItem): Float32Array | undefined => {
+    if (!previous || !chunk.inputHash) return;
+    const row = previous.get(chunk.hash, chunk.inputHash) as { embedding: Uint8Array } | undefined;
+    if (row) return new Float32Array(new Uint8Array(row.embedding).buffer);
+  };
 
   // Create a session manager for this llm instance
   const result = await withLLMSessionForLlm(llm, async (session) => {
@@ -2871,14 +2893,13 @@ async function embedWithIndexLockHeld(
     };
     const tryEmbedChunk = async (chunk: ChunkItem): Promise<boolean> => {
       try {
-        const text = formatDocForEmbedding(chunk.text, chunk.title, embedModelUri);
-        const result = await session.embed(text, { model });
-        if (!result) {
+        const vector = reuse(chunk) ?? (await session.embed(chunk.text, { model }))?.embedding;
+        if (!vector) {
           recordFailure(chunk, "embedding returned no vector");
           return false;
         }
         assertNoForeignTransaction();
-        insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(result.embedding), model, now, chunk.expectedTotalChunks, fingerprint);
+        insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(vector), model, now, chunk.expectedTotalChunks, fingerprint, chunk.inputHash);
         chunksEmbedded++;
         successesSinceRetry++;
         clearFailure(chunk);
@@ -2934,11 +2955,17 @@ async function embedWithIndexLockHeld(
         );
 
         for (let seq = 0; seq < chunks.length; seq++) {
+          // Match the input the model saw, including the title, not the
+          // chunk's offset or ordinal. An edit can move an unchanged chunk.
+          const text = formatDocForEmbedding(chunks[seq]!.text, title, model);
+          const inputHash = chunks.length > 1
+            ? createHash("sha256").update(model).update("\0").update(fingerprint).update("\0").update(text).digest()
+            : null;
           batchChunks.push({
             hash: doc.hash,
             path: doc.path,
-            title,
-            text: chunks[seq]!.text,
+            inputHash,
+            text,
             seq,
             pos: chunks[seq]!.pos,
             tokens: chunks[seq]!.tokens,
@@ -2959,12 +2986,11 @@ async function embedWithIndexLockHeld(
 
       if (!vectorTableInitialized) {
         const firstChunk = batchChunks[0]!;
-        const firstText = formatDocForEmbedding(firstChunk.text, firstChunk.title, embedModelUri);
-        const firstResult = await session.embed(firstText, { model });
-        if (!firstResult) {
+        const firstVector = reuse(firstChunk) ?? (await session.embed(firstChunk.text, { model }))?.embedding;
+        if (!firstVector) {
           throw new Error("Failed to get embedding dimensions from first chunk");
         }
-        store.ensureVecTable(firstResult.embedding.length);
+        store.ensureVecTable(firstVector.length);
         vectorTableInitialized = true;
       }
 
@@ -2991,10 +3017,10 @@ async function embedWithIndexLockHeld(
 
         const batchEnd = Math.min(batchStart + BATCH_SIZE, batchChunks.length);
         const chunkBatch = batchChunks.slice(batchStart, batchEnd);
-        const texts = chunkBatch.map(chunk => formatDocForEmbedding(chunk.text, chunk.title, embedModelUri));
-
         try {
-          const embeddings = await session.embedBatch(texts, { model });
+          const cached = chunkBatch.map(reuse);
+          const texts = chunkBatch.filter((_, i) => !cached[i]).map(chunk => chunk.text);
+          const embeddings = texts.length ? await session.embedBatch(texts, { model }) : [];
           // One IMMEDIATE transaction per batch: every chunk writes several
           // rows across three tables, and a kill mid-batch must not leave
           // them out of step. Failure bookkeeping runs after the commit.
@@ -3004,11 +3030,12 @@ async function embedWithIndexLockHeld(
           const stored: ChunkItem[] = [];
           const unembedded: ChunkItem[] = [];
           db.transaction(() => {
+            let next = 0;
             for (let i = 0; i < chunkBatch.length; i++) {
               const chunk = chunkBatch[i]!;
-              const embedding = embeddings[i];
-              if (embedding) {
-                insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(embedding.embedding), model, now, chunk.expectedTotalChunks, fingerprint);
+              const vector = cached[i] ?? embeddings[next++]?.embedding;
+              if (vector) {
+                insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(vector), model, now, chunk.expectedTotalChunks, fingerprint, chunk.inputHash);
                 stored.push(chunk);
               } else {
                 unembedded.push(chunk);
@@ -3946,6 +3973,7 @@ export type CleanupHooks = {
  */
 export function runCleanup(db: Database, hooks: CleanupHooks = {}): CleanupStats {
   const cacheCount = deleteLLMCache(db);
+  db.exec("DELETE FROM previous_embeddings");
   const orphanedVectors = cleanupOrphanedVectors(db);
   const plan = vectorRepackPlan(db);
   const vectorsRepacked = repackWanted(plan);
@@ -4193,9 +4221,12 @@ export function updateDocument(
   hash: string,
   modifiedAt: string
 ): void {
-  db.prepare(`UPDATE documents SET title = ?, hash = ?, modified_at = ? WHERE id = ?`)
-    .run(title, hash, modifiedAt, documentId);
-  rebuildDocumentFTS(db, documentId);
+  db.transaction(() => {
+    rememberPreviousEmbeddings(db, documentId, hash);
+    db.prepare(`UPDATE documents SET title = ?, hash = ?, modified_at = ? WHERE id = ?`)
+      .run(title, hash, modifiedAt, documentId);
+    rebuildDocumentFTS(db, documentId);
+  }).immediate();
 }
 
 /**
@@ -5781,6 +5812,7 @@ export function clearAllEmbeddings(db: Database, collection?: string): void {
 function clearEmbeddingsWithIndexLockHeld(db: Database, collection?: string): void {
   if (!collection) {
     db.transaction(() => {
+      db.exec("DELETE FROM previous_embeddings");
       db.exec(`DELETE FROM content_vectors`);
       dropVectorIndex(db);
     }).immediate();
@@ -5801,6 +5833,7 @@ function clearEmbeddingsWithIndexLockHeld(db: Database, collection?: string): vo
   const collectionId = resolveCollectionId(db, collection);
 
   withLazyContentVectorMigration(db, () => db.transaction(() => {
+    db.prepare("DELETE FROM previous_embeddings WHERE document_id IN (SELECT id FROM documents WHERE collection = ?)").run(collection);
     if (collectionId !== undefined) {
       const rows = db.prepare(`
         SELECT id FROM ${VEC_ROWS_TABLE}
@@ -5874,6 +5907,24 @@ export function copyVectorsToNewCollections(db: Database, collection?: string): 
   });
 }
 
+function rememberPreviousEmbeddings(db: Database, documentId: number, nextHash: string): void {
+  if (!readableVectorLayout(db)) return;
+  if (db.prepare("SELECT 1 FROM content_vectors WHERE hash = ? LIMIT 1").get(nextHash)) {
+    db.prepare("DELETE FROM previous_embeddings WHERE document_id = ?").run(documentId);
+    return;
+  }
+  // A second edit before embedding has no vectors of its own. Leave the
+  // previous inputs in place. Read just one copy across collection partitions.
+  withLazyContentVectorMigration(db, () => db.prepare(`
+    INSERT OR IGNORE INTO previous_embeddings (document_id, input_hash, embedding)
+    SELECT d.id, cv.input_hash, v.embedding
+    FROM documents d JOIN content_vectors cv ON cv.hash = d.hash
+    CROSS JOIN ${VEC_TABLE} v
+    WHERE d.id = ? AND cv.input_hash IS NOT NULL
+      AND v.rowid = (SELECT id FROM ${VEC_ROWS_TABLE} WHERE hash = cv.hash AND seq = cv.seq LIMIT 1)
+  `).run(documentId));
+}
+
 /**
  * Insert a single embedding: the content_vectors row plus one row in the
  * partition of every active collection that holds the hash, in one
@@ -5889,12 +5940,13 @@ export function insertEmbedding(
   model: string,
   embeddedAt: string,
   totalChunks: number = 1,
-  fingerprint: string = getEmbeddingFingerprint(model)
+  fingerprint: string = getEmbeddingFingerprint(model),
+  inputHash: Uint8Array | null = null,
 ): void {
   withLazyContentVectorMigration(db, () => {
     db.transaction(() => {
-      db.prepare(`INSERT OR REPLACE INTO content_vectors (hash, seq, pos, model, embed_fingerprint, total_chunks, embedded_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
-        .run(hash, seq, pos, model, fingerprint, totalChunks, embeddedAt);
+      db.prepare(`INSERT OR REPLACE INTO content_vectors (hash, seq, pos, model, embed_fingerprint, total_chunks, embedded_at, input_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(hash, seq, pos, model, fingerprint, totalChunks, embeddedAt, inputHash);
       for (const collection of activeCollectionsOfHash(db, hash)) {
         upsertPartitionVector(db, hash, seq, allocateCollectionId(db, collection), embedding);
       }
@@ -5907,10 +5959,17 @@ function removeIncompleteEmbeddings(db: Database, expectedChunksByHash: Map<stri
     let removed = 0;
     const rowsStmt = db.prepare(`SELECT seq FROM content_vectors WHERE hash = ? AND model = ?`);
     const deleteContentStmt = db.prepare(`DELETE FROM content_vectors WHERE hash = ? AND model = ?`);
+    const forgetPrevious = db.prepare("SELECT 1 FROM previous_embeddings LIMIT 1").get()
+      ? db.prepare("DELETE FROM previous_embeddings WHERE document_id IN (SELECT id FROM documents WHERE hash = ?)")
+      : null;
 
     for (const [hash, expectedChunks] of expectedChunksByHash) {
       const rows = rowsStmt.all(hash, model) as { seq: number }[];
-      if (rows.length === 0 || rows.length === expectedChunks) continue;
+      if (rows.length === expectedChunks) {
+        forgetPrevious?.run(hash);
+        continue;
+      }
+      if (rows.length === 0) continue;
 
       deletePartitionRowsOfHash(db, hash);
       deleteContentStmt.run(hash, model);
