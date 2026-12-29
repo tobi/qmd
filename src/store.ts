@@ -870,7 +870,12 @@ export function resolveVirtualPath(db: Database, virtualPath: string): string | 
  * Returns null if the file is not in any indexed collection.
  */
 export function toVirtualPath(db: Database, absolutePath: string): string | null {
-  // Get all collections from DB
+  const match = findIndexedFile(db, absolutePath);
+  return match ? buildVirtualPath(match.collectionName, match.path) : null;
+}
+
+// Collection roots can overlap. Only use a collection that indexes the file.
+function findIndexedFile(db: Database, absolutePath: string): VirtualPath | null {
   const collections = getStoreCollections(db);
 
   // Find which collection this absolute path belongs to
@@ -890,7 +895,7 @@ export function toVirtualPath(db: Database, absolutePath: string): string | null
       `).get(coll.name, relativePath) as { path: string } | null;
 
       if (doc) {
-        return buildVirtualPath(coll.name, relativePath);
+        return { collectionName: coll.name, path: relativePath };
       }
     }
   }
@@ -4641,49 +4646,15 @@ export function getContextForFile(db: Database, filepath: string): string | null
   // Handle undefined or null filepath
   if (!filepath) return null;
 
-  // Get all collections from DB
-  const collections = getStoreCollections(db);
+  const virtual = filepath.startsWith('qmd://');
+  const match = virtual ? parseVirtualPath(filepath) : findIndexedFile(db, filepath);
+  if (!match) return null;
 
-  // Parse virtual path format: qmd://collection/path
-  let collectionName: string | null = null;
-  let relativePath: string | null = null;
+  const { collectionName, path: relativePath } = match;
+  if (virtual && !findActiveDocument(db, collectionName, relativePath)) return null;
 
-  const parsedVirtual = filepath.startsWith('qmd://') ? parseVirtualPath(filepath) : null;
-  if (parsedVirtual) {
-    collectionName = parsedVirtual.collectionName;
-    relativePath = parsedVirtual.path;
-  } else {
-    // Filesystem path: find which collection this absolute path belongs to
-    for (const coll of collections) {
-      // Skip collections with missing paths
-      if (!coll || !coll.path) continue;
-
-      if (filepath.startsWith(coll.path + '/') || filepath === coll.path) {
-        collectionName = coll.name;
-        // Extract relative path
-        relativePath = filepath.startsWith(coll.path + '/')
-          ? filepath.slice(coll.path.length + 1)
-          : '';
-        break;
-      }
-    }
-
-    if (!collectionName || relativePath === null) return null;
-  }
-
-  // Get the collection from DB
   const coll = getStoreCollection(db, collectionName);
   if (!coll) return null;
-
-  // Verify this document exists in the database
-  const doc = db.prepare(`
-    SELECT d.path
-    FROM documents d
-    WHERE d.collection = ? AND d.path = ? AND d.active = 1
-    LIMIT 1
-  `).get(collectionName, relativePath) as { path: string } | null;
-
-  if (!doc) return null;
 
   // Collect ALL matching contexts (global + all path prefixes)
   const contexts: string[] = [];

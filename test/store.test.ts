@@ -1564,6 +1564,24 @@ describe("Path Context", () => {
     await cleanupTestDb(store);
   });
 
+  test("getContextForFile skips a parent collection that does not index the file", async () => {
+    const store = await createTestStore();
+    const parent = await createTestCollection({ pwd: "/test/notes", glob: "*.md" });
+    const child = await createTestCollection({ pwd: "/test/notes/api" });
+    await addPathContext(parent, "/", "General notes");
+    await addPathContext(child, "/", "API documentation");
+    await insertTestDocument(store.db, child, { displayPath: "guide.md" });
+
+    const path = "/test/notes/api/guide.md";
+    expect(store.toVirtualPath(path)).toBe("qmd://api/guide.md");
+    expect(store.getContextForFile("qmd://api/guide.md")).toBe("API documentation");
+    expect(store.getContextForFile("qmd://notes/api/guide.md")).toBeNull();
+    expect(store.getContextForFile(path)).toBe("API documentation");
+    expect(store.getContextForFile("/test/notes/api/missing.md")).toBeNull();
+
+    await cleanupTestDb(store);
+  });
+
   test("getContextForFile returns all matching contexts", async () => {
     const store = await createTestStore();
     const collectionName = await createTestCollection({ pwd: "/test/collection", glob: "**/*.md" });
