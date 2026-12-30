@@ -6941,6 +6941,15 @@ export function getHybridRrfWeights(rankedListMeta: RankedListMeta[]): number[] 
   return rankedListMeta.map(meta => meta.queryType === "original" ? 2.0 : 1.0);
 }
 
+function selectChunkCandidates(
+  fused: RankedResult[], candidateLimit: number, limit: number, skipRerank: boolean
+): RankedResult[] {
+  const shortlist = fused.slice(0, candidateLimit);
+  // RRF already deduplicates files. Without reranking, scores only decrease
+  // with position, so later chunks cannot displace any of the first hits.
+  return skipRerank && limit >= 0 && limit < shortlist.length ? shortlist.slice(0, limit) : shortlist;
+}
+
 /**
  * Hybrid search: BM25 + vector + query expansion + RRF + chunked reranking.
  *
@@ -7103,7 +7112,7 @@ export async function hybridQuery(
   const weights = getHybridRrfWeights(rankedListMeta);
   const fused = reciprocalRankFusion(rankedLists, weights);
   const rrfTraceByFile = explain ? buildRrfTrace(rankedLists, weights, rankedListMeta) : null;
-  const candidates = fused.slice(0, candidateLimit);
+  const candidates = selectChunkCandidates(fused, candidateLimit, limit, skipRerank);
 
   if (candidates.length === 0) return [];
 
@@ -7508,7 +7517,7 @@ export async function structuredSearch(
   const weights = rankedLists.map((_, i) => i === 0 ? 2.0 : 1.0);
   const fused = reciprocalRankFusion(rankedLists, weights);
   const rrfTraceByFile = explain ? buildRrfTrace(rankedLists, weights, rankedListMeta) : null;
-  const candidates = fused.slice(0, candidateLimit);
+  const candidates = selectChunkCandidates(fused, candidateLimit, limit, skipRerank);
 
   if (candidates.length === 0) return [];
 
