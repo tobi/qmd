@@ -2754,6 +2754,24 @@ describe("Snippet Extraction", () => {
     expect(result.snippet).toContain("\nbefore\nneedle...");
   });
 
+  test("extractSnippet preserves a full matching line before a final newline", () => {
+    const line = "x".repeat(497) + " 搜索";
+    const result = extractSnippet("header\n" + line + "\n", "搜索");
+
+    expect(result).toEqual({
+      line: 2,
+      snippet: "@@ -2,1 @@ (1 before, 1 after)\n" + line,
+      linesBefore: 1,
+      linesAfter: 1,
+      snippetLines: 1,
+    });
+  });
+
+  test("extractSnippet drops trailing context when the ellipsis would clip the first line", () => {
+    const result = extractSnippet("needle\nnext\nlast", "needle", 8);
+    expect(result.snippet).toBe("@@ -1,1 @@ (0 before, 2 after)\nneedle");
+  });
+
   test("extractSnippet respects maxLen for content", () => {
     const body = "A".repeat(1000);
     const result = extractSnippet(body, "query", 100);

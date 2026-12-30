@@ -6818,6 +6818,13 @@ export function extractSnippet(body: string, query: string, maxLen = 500, chunkP
     snippetText = snippetLines.join('\n');
   }
 
+  // Prefer a complete matching line over trailing context and an ellipsis.
+  const match = lines[bestLine]!;
+  if (snippetText.length > maxLen && match.length <= maxLen && match.length > maxLen - 3) {
+    snippetLines.length = 1;
+    snippetText = match;
+  }
+
   // If we focused on a chunk window and it produced an empty/whitespace-only snippet,
   // fall back to a full-document snippet so we always show something useful.
   if (chunkPos && chunkPos > 0 && snippetText.trim().length === 0) {
