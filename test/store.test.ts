@@ -3817,6 +3817,29 @@ describe("Collection-scoped keyword search", () => {
     }
   });
 
+  test.each(["structured", "hybrid"])("%s search only resolves returned contexts without reranking", async mode => {
+    const store = await createTestStore();
+    try {
+      await crowdedCollections(store, 10);
+      store.expandQuery = async () => [];
+      const context = vi.spyOn(store, "getContextForFile");
+      const search = (limit: number) => {
+        const options = { limit, skipRerank: true, explain: true };
+        return mode === "structured"
+          ? structuredSearch(store, [{ type: "lex", query: "zebra" }], options)
+          : hybridQuery(store, "zebra", options);
+      };
+
+      const all = await search(10);
+      expect(all).toHaveLength(10);
+      context.mockClear();
+      expect(await search(3)).toEqual(all.slice(0, 3));
+      expect(context).toHaveBeenCalledTimes(3);
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
   test("structuredSearch over two crowded-out collections returns a match from each", async () => {
     const store = await createTestStore();
     try {
