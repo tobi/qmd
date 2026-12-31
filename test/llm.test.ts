@@ -8,7 +8,8 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, vi } from "vitest";
-import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
@@ -251,6 +252,93 @@ describe("model download progress (#776)", () => {
       );
     } finally {
       setNodeLlamaCppModuleForTest(null);
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("HTTP model URL cache isolation (#1228)", () => {
+  test("LlamaCpp.resolveModel keeps distinct cache files for HTTP URLs with the same filename", async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), "qmd-http-cache-"));
+    const payloadOne = Buffer.from("GGUF_ONE_PAYLOAD_1228");
+    const payloadTwo = Buffer.from("GGUF_TWO_PAYLOAD_1228");
+    const server = createServer((req, res) => {
+      if (req.url === "/one/weights.gguf") {
+        res.writeHead(200, { "Content-Length": payloadOne.length });
+        res.end(payloadOne);
+        return;
+      }
+      if (req.url === "/two/weights.gguf") {
+        res.writeHead(200, { "Content-Length": payloadTwo.length });
+        res.end(payloadTwo);
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    const urlOne = `http://127.0.0.1:${port}/one/weights.gguf`;
+    const urlTwo = `http://127.0.0.1:${port}/two/weights.gguf`;
+
+    try {
+      const llm = new LlamaCpp({ modelCacheDir: cacheDir });
+      const pathOne = await (llm as any).resolveModel(urlOne);
+      const pathTwo = await (llm as any).resolveModel(urlTwo);
+
+      expect(pathOne).not.toBe(pathTwo);
+      expect(readFileSync(pathOne, "utf8")).toBe("GGUF_ONE_PAYLOAD_1228");
+      expect(readFileSync(pathTwo, "utf8")).toBe("GGUF_TWO_PAYLOAD_1228");
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      );
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  test("LlamaCpp.resolveModel distinguishes query strings and ignores fragments", async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), "qmd-http-query-"));
+    const payloadV1 = Buffer.from("GGUF_VERSION_1");
+    const payloadV2 = Buffer.from("GGUF_VERSION_2");
+    const server = createServer((req, res) => {
+      if (req.url === "/weights.gguf?v=1") {
+        res.writeHead(200, { "Content-Length": payloadV1.length });
+        res.end(payloadV1);
+        return;
+      }
+      if (req.url === "/weights.gguf?v=2") {
+        res.writeHead(200, { "Content-Length": payloadV2.length });
+        res.end(payloadV2);
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    const urlV1 = `http://127.0.0.1:${port}/weights.gguf?v=1`;
+    const urlV1Hash = `${urlV1}#fragment`;
+    const urlV2 = `http://127.0.0.1:${port}/weights.gguf?v=2`;
+
+    try {
+      const llm = new LlamaCpp({ modelCacheDir: cacheDir });
+      const pathV1 = await (llm as any).resolveModel(urlV1);
+      const pathV1Hash = await (llm as any).resolveModel(urlV1Hash);
+      const pathV2 = await (llm as any).resolveModel(urlV2);
+
+      expect(pathV1Hash).toBe(pathV1);
+      expect(pathV2).not.toBe(pathV1);
+      expect(readFileSync(pathV1, "utf8")).toBe("GGUF_VERSION_1");
+      expect(readFileSync(pathV2, "utf8")).toBe("GGUF_VERSION_2");
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      );
       rmSync(cacheDir, { recursive: true, force: true });
     }
   });

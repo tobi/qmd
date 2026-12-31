@@ -19,7 +19,7 @@ type NodeLlamaCppModule = {
   getLlamaGpuTypes?: (include?: "supported" | "allValid") => Promise<LlamaGpuMode[]>;
   resolveModelFile: (
     model: string,
-    optionsOrDirectory?: string | { directory?: string; cli?: boolean },
+    optionsOrDirectory?: string | { directory?: string; cli?: boolean; fileName?: string },
   ) => Promise<string>;
   LlamaChatSession: new (options: { contextSequence: unknown }) => {
     prompt: (prompt: string, options?: Record<string, unknown>) => Promise<string>;
@@ -77,6 +77,7 @@ export async function withNativeStdoutRedirectedToStderr<T>(fn: () => Promise<T>
 import { homedir } from "os";
 import { dirname, join } from "path";
 import { accessSync, constants, existsSync, mkdirSync, statSync, unlinkSync, readdirSync, readFileSync, writeFileSync, openSync, readSync, closeSync } from "fs";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { RemoteEmbedder, isRemoteEmbedModel, type RemoteEmbedOptions } from "./remote-embed.js";
 import { JevReranker, isJevModel, type JevRerankOptions } from "./jev.js";
@@ -521,14 +522,46 @@ function validateGgufFile(filePath: string, modelUri: string): void {
 }
 
 
+function httpModelCacheFileName(model: string): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(model);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return undefined;
+  }
+  // Hash the full normalized URL (origin + path + query) so distinct HTTP
+  // URLs sharing the same basename never collide in the flat cache directory.
+  parsed.hash = "";
+  const urlHash = createHash("sha256").update(parsed.toString()).digest("hex").slice(0, 16);
+  const segment = parsed.pathname.split("/").pop() || "model.gguf";
+  let rawName = segment;
+  try {
+    rawName = decodeURIComponent(segment);
+  } catch {
+    // Keep the raw segment if percent-decoding fails.
+  }
+  const safeName = rawName.replace(/[^a-zA-Z0-9._-]+/g, "_") || "model.gguf";
+  return `http_${urlHash}_${safeName}`;
+}
+
 /**
  * node-llama-cpp prints a multi-line download progress bar when the second
  * argument is a directory string (`cli` defaults to true). Agent transcripts
  * capture that as thousands of tokens. Always pass an options object so the
  * bar is off unless the caller opts in (#776).
  */
-function resolveModelFileArgs(cacheDir: string, cli = false): { directory: string; cli: boolean } {
-  return { directory: cacheDir, cli };
+function resolveModelFileArgs(
+  cacheDir: string,
+  cli = false,
+  model?: string,
+): { directory: string; cli: boolean; fileName?: string } {
+  const fileName = model ? httpModelCacheFileName(model) : undefined;
+  return fileName
+    ? { directory: cacheDir, cli, fileName }
+    : { directory: cacheDir, cli };
 }
 
 export async function pullModels(
@@ -553,13 +586,18 @@ export async function pullModels(
     }
     let refreshed = false;
     const hfRef = parseHfUri(model);
-    const filename = model.split("/").pop();
+    const httpFileName = httpModelCacheFileName(model);
+    const filename = httpFileName ?? model.split("/").pop();
     const entries = readdirSync(cacheDir, { withFileTypes: true });
-    const cached = filename
+    const cached = httpFileName
       ? entries
-          .filter((entry) => entry.isFile() && entry.name.includes(filename))
+          .filter((entry) => entry.isFile() && entry.name === httpFileName)
           .map((entry) => join(cacheDir, entry.name))
-      : [];
+      : filename
+        ? entries
+            .filter((entry) => entry.isFile() && entry.name.includes(filename))
+            .map((entry) => join(cacheDir, entry.name))
+        : [];
 
     if (hfRef && filename) {
       const etagPath = join(cacheDir, `${filename}.etag`);
@@ -585,7 +623,7 @@ export async function pullModels(
     }
 
     const { resolveModelFile } = await loadNodeLlamaCpp();
-    const path = await resolveModelFile(model, resolveModelFileArgs(cacheDir, options.cli === true));
+    const path = await resolveModelFile(model, resolveModelFileArgs(cacheDir, options.cli === true, model));
     validateGgufFile(path, model);
     const sizeBytes = existsSync(path) ? statSync(path).size : 0;
     if (hfRef && filename) {
@@ -1443,7 +1481,7 @@ export class LlamaCpp implements LLM {
     this.ensureModelCacheDir();
     // resolveModelFile handles HF URIs and downloads to the cache dir
     const { resolveModelFile } = await loadNodeLlamaCpp();
-    const modelPath = await resolveModelFile(modelUri, resolveModelFileArgs(this.modelCacheDir));
+    const modelPath = await resolveModelFile(modelUri, resolveModelFileArgs(this.modelCacheDir, false, modelUri));
     validateGgufFile(modelPath, modelUri);
     return modelPath;
   }
