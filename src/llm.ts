@@ -75,8 +75,8 @@ export async function withNativeStdoutRedirectedToStderr<T>(fn: () => Promise<T>
 }
 
 import { homedir } from "os";
-import { dirname, join } from "path";
-import { accessSync, constants, existsSync, mkdirSync, statSync, unlinkSync, readdirSync, readFileSync, writeFileSync, openSync, readSync, closeSync } from "fs";
+import { basename, dirname, join, resolve } from "path";
+import { accessSync, constants, existsSync, mkdirSync, statSync, unlinkSync, readdirSync, readFileSync, writeFileSync, openSync, readSync, closeSync, mkdtempSync, renameSync, rmSync, linkSync, copyFileSync } from "fs";
 import { createRequire } from "node:module";
 import { RemoteEmbedder, isRemoteEmbedModel, type RemoteEmbedOptions } from "./remote-embed.js";
 import { JevReranker, isJevModel, type JevRerankOptions } from "./jev.js";
@@ -531,6 +531,99 @@ function resolveModelFileArgs(cacheDir: string, cli = false): { directory: strin
   return { directory: cacheDir, cli };
 }
 
+/** Preserve a private rollback copy before replacing a cache entry. Prefer
+ * hard links, but copy (or clone) when the filesystem explicitly reports that
+ * links are unsupported. A failed copy leaves the original untouched.
+ */
+function backupRefreshFile(source: string, target: string): void {
+  try {
+    linkSync(source, target);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOTSUP" && code !== "EOPNOTSUPP" && code !== "ENOSYS") throw err;
+    copyFileSync(source, target, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+  }
+}
+
+/** Download into a private sibling directory before touching the usable cache.
+ * The downloader may create several GGUF parts; validate each before publishing.
+ * Hard links avoid copying gigabytes when supported; a copy needs more space.
+ */
+async function refreshHfModel(
+  model: string, hfRef: HfRef, cacheDir: string, etagPath: string,
+  remoteEtag: string | null, cli: boolean,
+): Promise<string> {
+  const stage = mkdtempSync(join(cacheDir, ".qmd-model-refresh-"));
+  const backup = join(stage, "backup");
+  let retainStage = false;
+  try {
+    const { resolveModelFile } = await loadNodeLlamaCpp();
+    const downloaded = resolve(await resolveModelFile(model, resolveModelFileArgs(stage, cli)));
+    if (dirname(downloaded) !== resolve(stage) || !existsSync(downloaded)) {
+      throw new Error("Model downloader did not return a file in its staging directory");
+    }
+    const entrypoint = basename(downloaded);
+    const parts = readdirSync(stage, { withFileTypes: true })
+      .filter(entry => entry.isFile() && (entry.name === entrypoint || entry.name.toLowerCase().endsWith(".gguf")))
+      .map(entry => entry.name);
+    if (!parts.includes(entrypoint)) throw new Error("Downloaded model is not a regular file");
+    for (const part of parts) validateGgufFile(join(stage, part), model);
+
+    // Do not stamp a new model with an ETag observed only after download.
+    // A missing/changed HEAD is deliberately left untagged for a later retry.
+    const confirmedEtag = await getRemoteEtag(hfRef);
+    const nextEtag = remoteEtag && remoteEtag === confirmedEtag ? remoteEtag : null;
+    const stagedTag = join(stage, "next.etag");
+    if (nextEtag) writeFileSync(stagedTag, nextEtag + "\n", "utf-8");
+
+    mkdirSync(backup);
+    const oldParts = new Set<string>();
+    for (const part of parts) {
+      const target = join(cacheDir, part);
+      if (existsSync(target)) {
+        backupRefreshFile(target, join(backup, part));
+        oldParts.add(part);
+      }
+    }
+    const oldTag = existsSync(etagPath);
+    if (oldTag) backupRefreshFile(etagPath, join(backup, "previous.etag"));
+
+    const published: string[] = [];
+    let tagInvalidated = false;
+    try {
+      // Invalidate before replacing bytes; a crash between renames must not
+      // leave an old ETag certifying a partially published replacement.
+      if (oldTag) {
+        unlinkSync(etagPath);
+        tagInvalidated = true;
+      }
+      for (const part of parts) {
+        renameSync(join(stage, part), join(cacheDir, part));
+        published.push(part);
+      }
+      if (nextEtag) renameSync(stagedTag, etagPath);
+    } catch (err) {
+      // The old cache remains untouched on download/validation failure, and
+      // ordinary publication failures restore all names already replaced.
+      try {
+        for (const part of published.reverse()) {
+          const target = join(cacheDir, part);
+          if (oldParts.has(part)) renameSync(join(backup, part), target);
+          else unlinkSync(target);
+        }
+        if (tagInvalidated) renameSync(join(backup, "previous.etag"), etagPath);
+      } catch (rollbackError) {
+        retainStage = true;
+        throw new AggregateError([err, rollbackError], `Model refresh rollback failed; backups retained in ${backup}`);
+      }
+      throw err;
+    }
+    return join(cacheDir, basename(downloaded));
+  } finally {
+    if (!retainStage) rmSync(stage, { recursive: true, force: true });
+  }
+}
+
 export async function pullModels(
   models: string[],
   options: { refresh?: boolean; cacheDir?: string; cli?: boolean } = {}
@@ -554,47 +647,41 @@ export async function pullModels(
     let refreshed = false;
     const hfRef = parseHfUri(model);
     const filename = model.split("/").pop();
-    const entries = readdirSync(cacheDir, { withFileTypes: true });
-    const cached = filename
-      ? entries
-          .filter((entry) => entry.isFile() && entry.name.includes(filename))
-          .map((entry) => join(cacheDir, entry.name))
-      : [];
-
     if (hfRef && filename) {
+      // A refresh never reuses a partially downloaded staged file. Other
+      // processes using this shared cache are not serialized by pullModels.
       const etagPath = join(cacheDir, `${filename}.etag`);
       const remoteEtag = await getRemoteEtag(hfRef);
-      const localEtag = existsSync(etagPath)
-        ? readFileSync(etagPath, "utf-8").trim()
-        : null;
-      const shouldRefresh =
-        options.refresh || !remoteEtag || remoteEtag !== localEtag || cached.length === 0;
-
+      const localEtag = existsSync(etagPath) ? readFileSync(etagPath, "utf-8").trim() : null;
+      const cached = readdirSync(cacheDir, { withFileTypes: true })
+        .some(entry => entry.isFile() && entry.name.includes(filename) && !entry.name.endsWith(".etag"));
+      const shouldRefresh = options.refresh || !remoteEtag || remoteEtag !== localEtag || !cached;
+      let path: string;
       if (shouldRefresh) {
-        for (const candidate of cached) {
-          if (existsSync(candidate)) unlinkSync(candidate);
-        }
-        if (existsSync(etagPath)) unlinkSync(etagPath);
-        refreshed = cached.length > 0;
+        path = await refreshHfModel(model, hfRef, cacheDir, etagPath, remoteEtag, options.cli === true);
+        refreshed = cached;
+      } else {
+        const { resolveModelFile } = await loadNodeLlamaCpp();
+        path = await resolveModelFile(model, resolveModelFileArgs(cacheDir, options.cli === true));
+        validateGgufFile(path, model);
       }
-    } else if (options.refresh && filename) {
+      const sizeBytes = existsSync(path) ? statSync(path).size : 0;
+      results.push({ model, path, sizeBytes, refreshed });
+      continue;
+    }
+    if (options.refresh && filename) {
+      const cached = readdirSync(cacheDir, { withFileTypes: true })
+        .filter(entry => entry.isFile() && entry.name.includes(filename));
       for (const candidate of cached) {
-        if (existsSync(candidate)) unlinkSync(candidate);
+        const path = join(cacheDir, candidate.name);
+        if (existsSync(path)) unlinkSync(path);
         refreshed = true;
       }
     }
-
     const { resolveModelFile } = await loadNodeLlamaCpp();
     const path = await resolveModelFile(model, resolveModelFileArgs(cacheDir, options.cli === true));
     validateGgufFile(path, model);
     const sizeBytes = existsSync(path) ? statSync(path).size : 0;
-    if (hfRef && filename) {
-      const remoteEtag = await getRemoteEtag(hfRef);
-      if (remoteEtag) {
-        const etagPath = join(cacheDir, `${filename}.etag`);
-        writeFileSync(etagPath, remoteEtag + "\n", "utf-8");
-      }
-    }
     results.push({ model, path, sizeBytes, refreshed });
   }
   return results;
