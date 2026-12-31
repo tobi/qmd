@@ -2241,6 +2241,24 @@ describe("search output formats", () => {
     expect(stdout).not.toMatch(/\/home\//);
   });
 
+  test("search XML escapes file attributes and snippet text", async () => {
+    const env = await createIsolatedTestEnv("search-xml");
+    const dir = join(testDir, "xml-docs");
+    await mkdir(dir);
+    await writeFile(join(dir, "R&D.md"), '# R&D "notes"\n\nCompare a < b && b > c. Literal &amp; and <tag>.\n');
+    const add = await runQmd(["collection", "add", dir, "--name", "docs"], env);
+    expect(add.exitCode).toBe(0);
+    const context = await runQmd(["context", "add", "qmd://docs/", 'Examples <draft> & "more"'], env);
+    expect(context.exitCode).toBe(0);
+
+    const { stdout, exitCode } = await runQmd(["search", "compare", "--format", "xml"], env);
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain('name="qmd://docs/R&amp;D.md"');
+    expect(stdout).toContain('title="R&amp;D &quot;notes&quot;"');
+    expect(stdout).toContain('context="Examples &lt;draft&gt; &amp; &quot;more&quot;"');
+    expect(stdout).toContain("Compare a &lt; b &amp;&amp; b &gt; c. Literal &amp;amp; and &lt;tag&gt;.");
+  });
+
   test("search --full-path --json swaps qmd:// for absolute realpath when cwd is unrelated", async () => {
     // Use "/" as cwd so the fixtures path (under tmpdir) is NOT a subpath of $PWD.
     const { stdout, exitCode } = await runQmd(
