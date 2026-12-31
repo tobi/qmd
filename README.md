@@ -1789,6 +1789,10 @@ checks. Free-text query expansion remains local unless bypassed with typed queri
 
 Used for generating query variations via `LlamaChatSession`.
 
+## Community implementations
+
+- [BloodQMD](https://github.com/nosliwhtes/bloodqmd-public) — independent native Blood implementation with local BM25/vector hybrid search, CLI, JSON/NDJSON output, and HTTP service.
+
 ## License
 
 MIT
