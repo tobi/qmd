@@ -4536,16 +4536,22 @@ export function findDocumentByDocid(db: Database, docid: string): { filepath: st
 
 export function findSimilarFiles(db: Database, query: string, maxDistance: number = 3, limit: number = 5): string[] {
   const stmt = db.prepare(`
-    SELECT d.path
+    SELECT d.collection, d.path
     FROM documents d
     WHERE d.active = 1
   `);
+  const queryLower = query.replace(/^qmd:\/\//, "").toLowerCase();
+  // Search results name files as collection/path, so a mistyped one has to be
+  // compared in that form too. Without a slash it can only be a bare path.
+  const mayNameCollection = queryLower.includes("/");
   // Large-result query (all active docs, up to 9k): iterate to bound heap
-  const queryLower = query.toLowerCase();
   const scored: { path: string; dist: number }[] = [];
-  for (const f of stmt.iterate() as IterableIterator<{ path: string }>) {
+  for (const f of stmt.iterate() as IterableIterator<{ collection: string; path: string }>) {
     const dist = levenshtein(f.path.toLowerCase(), queryLower);
-    if (dist <= maxDistance) scored.push({ path: f.path, dist });
+    const fullPath = `${f.collection}/${f.path}`;
+    const fullDist = mayNameCollection ? levenshtein(fullPath.toLowerCase(), queryLower) : Infinity;
+    if (Math.min(dist, fullDist) > maxDistance) continue;
+    scored.push(fullDist < dist ? { path: fullPath, dist: fullDist } : { path: f.path, dist });
   }
   return scored
     .sort((a, b) => a.dist - b.dist)
