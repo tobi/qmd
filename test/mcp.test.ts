@@ -1370,6 +1370,37 @@ describe("MCP HTTP Transport — 2026-07-28 protocol", () => {
     expect(serverInfo?.name).toBe("qmd");
   });
 
+  test("multi_get is an error only when it returns no file", async () => {
+    const multiGet = async (pattern: string) => {
+      const { json } = await postMcp(
+        {
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "multi_get", arguments: { pattern }, _meta: mcp2026Meta },
+        },
+        {
+          "MCP-Protocol-Version": MCP_2026,
+          "Mcp-Method": "tools/call",
+          "Mcp-Name": "multi_get",
+        },
+      );
+      return json.result;
+    };
+
+    for (const pattern of ["nowhere/*.md", "nowhere.md,missing.md"]) {
+      const result = await multiGet(pattern);
+      expect(result.isError, pattern).toBe(true);
+      expect(result.content[0].text).toContain("nowhere");
+    }
+
+    // One of two names is found: the file comes back, with the other one named
+    const partial = await multiGet("readme.md,nowhere.md");
+    expect(partial.isError).toBeFalsy();
+    expect(partial.content.map((c: { type: string }) => c.type)).toEqual(["text", "resource"]);
+    expect(partial.content[0].text).toContain("nowhere.md");
+  });
+
   test("POST without Mcp-Method is HeaderMismatch (-32020)", async () => {
     const { status, json } = await postMcp(
       {
