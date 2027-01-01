@@ -603,9 +603,12 @@ Intent-aware lex (C++ performance, not sports):
     track(async ({ pattern, maxLines, maxBytes, lineNumbers }) => {
       const { docs, errors } = await store.multiGet(pattern, { includeBody: true, maxBytes: maxBytes || DEFAULT_MULTI_GET_MAX_BYTES });
 
-      if (docs.length === 0 && errors.length === 0) {
+      // Nothing to return is a failed call, like a missing file in `get`. The
+      // store explains it in `errors`, also when a glob matches no file.
+      if (docs.length === 0) {
+        const reason = errors.length > 0 ? `Errors:\n${errors.join('\n')}` : `No files matched pattern: ${pattern}`;
         return {
-          content: [{ type: "text", text: `No files matched pattern: ${pattern}` }],
+          content: [{ type: "text", text: reason }],
           isError: true,
         };
       }
