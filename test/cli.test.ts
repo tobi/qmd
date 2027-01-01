@@ -390,6 +390,21 @@ describe("CLI Skill Commands", () => {
     expect(stdout).toContain("Tip: create a Claude symlink manually");
   });
 
+  test("links the Claude skill in the current project, and again with --force", async () => {
+    const projectDir = join(testDir, "skill-project-link");
+    await mkdir(projectDir, { recursive: true });
+
+    const claudeLink = join(projectDir, ".claude", "skills", "qmd");
+    for (const args of [["skill", "install", "--yes"], ["skill", "install", "--yes", "--force"]]) {
+      const { stdout, stderr, exitCode } = await runQmd(args, { cwd: projectDir });
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+      expect(stdout).toContain("✓ Linked Claude skill at");
+      expect(lstatSync(claudeLink).isSymbolicLink()).toBe(true);
+      expect(readFileSync(join(claudeLink, "SKILL.md"), "utf-8")).toContain("!`qmd skill show`");
+    }
+  });
+
   test("installs globally and creates the Claude symlink with --yes", async () => {
     const fakeHome = join(testDir, "skill-home");
     await mkdir(fakeHome, { recursive: true });

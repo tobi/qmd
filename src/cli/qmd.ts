@@ -3920,13 +3920,16 @@ function ensureClaudeSymlink(linkPath: string, targetDir: string, force: boolean
     }
   }
 
-  const linkTarget = relativePath(parentDir, targetDir) || ".";
+  // Windows only lets administrators and Developer Mode users create symlinks.
+  // A junction needs no extra rights, but its target has to be absolute.
+  const isWindows = process.platform === "win32";
+  const linkTarget = isWindows ? pathResolve(targetDir) : relativePath(parentDir, targetDir) || ".";
 
   mkdirSync(parentDir, { recursive: true });
 
   if (pathExists(linkPath)) {
     const stat = lstatSync(linkPath);
-    if (stat.isSymbolicLink() && readlinkSync(linkPath) === linkTarget) {
+    if (stat.isSymbolicLink() && pathResolve(parentDir, readlinkSync(linkPath)) === pathResolve(targetDir)) {
       return true;
     }
     if (!force) {
@@ -3935,7 +3938,7 @@ function ensureClaudeSymlink(linkPath: string, targetDir: string, force: boolean
     removePath(linkPath);
   }
 
-  symlinkSync(linkTarget, linkPath, "dir");
+  symlinkSync(linkTarget, linkPath, isWindows ? "junction" : "dir");
   return true;
 }
 
