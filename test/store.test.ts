@@ -4095,6 +4095,22 @@ describe("Fuzzy Matching", () => {
     await cleanupTestDb(store);
   });
 
+  test("findSimilarFiles suggests a file for a mistyped collection/path", async () => {
+    const store = await createTestStore();
+    const collectionName = await createTestCollection({ pwd: "/test/research-notes" });
+    await insertTestDocument(store.db, collectionName, { name: "garden", displayPath: "garden.md" });
+
+    // The form search results use, and its qmd:// spelling
+    for (const query of [`${collectionName}/gardn.md`, `qmd://${collectionName}/gardn.md`]) {
+      expect(store.findSimilarFiles(query, 3, 5), query).toEqual([`${collectionName}/garden.md`]);
+      const result = store.findDocument(query);
+      expect("error" in result && result.error === "not_found" && result.similarFiles, query).toEqual([`${collectionName}/garden.md`]);
+    }
+    expect(store.findSimilarFiles("gardn.md", 3, 5)).toEqual(["garden.md"]);
+
+    await cleanupTestDb(store);
+  });
+
   test("findSimilarFiles respects maxDistance", async () => {
     const store = await createTestStore();
     const collectionName = await createTestCollection();
