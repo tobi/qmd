@@ -10,7 +10,7 @@ import { mkdtemp, rm, writeFile } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import { qmdHomedir } from "../src/paths.js";
-import { getConfigPath, loadConfig, setConfigIndexName } from "../src/collections.js";
+import { findContextForPath, getConfigPath, loadConfig, setConfigIndexName } from "../src/collections.js";
 
 // Save/restore env vars around each test
 let savedEnv: Record<string, string | undefined>;
@@ -100,6 +100,27 @@ describe("getConfigDir via getConfigPath", () => {
       process.env.QMD_CONFIG_DIR = dir;
       await writeFile(join(dir, "index.yml"), "");
       expect(loadConfig()).toEqual({ collections: {} });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("findContextForPath matches whole path segments", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "qmd-context-config-"));
+    try {
+      process.env.QMD_CONFIG_DIR = dir;
+      await writeFile(join(dir, "index.yml"), [
+        "collections:",
+        "  notes:",
+        "    path: /notes",
+        "    pattern: '**/*.md'",
+        "    context:",
+        "      /: Personal notes",
+        "      /work: Work notes",
+        "",
+      ].join("\n"));
+      expect(findContextForPath("notes", "work/plan.md")).toBe("Work notes");
+      expect(findContextForPath("notes", "workshop/bench.md")).toBe("Personal notes");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

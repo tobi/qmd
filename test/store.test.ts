@@ -1592,6 +1592,31 @@ describe("Path Context", () => {
 
     await cleanupTestDb(store);
   });
+
+  test("a context covers its directory, not siblings that share the prefix", async () => {
+    const store = await createTestStore();
+    const collectionName = await createTestCollection({ pwd: "/test/collection", glob: "**/*.md" });
+    await addPathContext(collectionName, "/", "Personal notes");
+    await addPathContext(collectionName, "/work", "Work notes");
+    await addPathContext(collectionName, "/work/plan.md", "Release plan");
+
+    for (const displayPath of ["work/plan.md", "work/budget.md", "workshop/bench.md", "work.md"]) {
+      await insertTestDocument(store.db, collectionName, { name: displayPath, displayPath });
+    }
+
+    const expected = {
+      "work/plan.md": "Personal notes\n\nWork notes\n\nRelease plan",
+      "work/budget.md": "Personal notes\n\nWork notes",
+      "workshop/bench.md": "Personal notes",
+      "work.md": "Personal notes",
+    };
+    for (const [path, context] of Object.entries(expected)) {
+      expect(store.getContextForFile(`/test/collection/${path}`), path).toBe(context);
+      expect(store.getContextForPath(collectionName, path), path).toBe(context);
+    }
+
+    await cleanupTestDb(store);
+  });
 });
 
 // =============================================================================
