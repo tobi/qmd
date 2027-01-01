@@ -29,7 +29,7 @@ import {
 } from "fs";
 import { basename, dirname, isAbsolute, join, resolve } from "path";
 import { randomBytes } from "crypto";
-import { qmdHomedir } from "./paths.js";
+import { contextPathCovers, qmdHomedir } from "./paths.js";
 import { isBusyError, openDatabase } from "./db.js";
 import YAML from "yaml";
 import type { RemoteEmbedOptions } from "./remote-embed.js";
@@ -1116,11 +1116,9 @@ export class CollectionConfigScope {
     const matches: Array<{ prefix: string; context: string }> = [];
 
     for (const [prefix, context] of Object.entries(collection.context)) {
-      // Normalize paths for comparison
-      const normalizedPath = filePath.startsWith("/") ? filePath : `/${filePath}`;
       const normalizedPrefix = prefix.startsWith("/") ? prefix : `/${prefix}`;
 
-      if (normalizedPath.startsWith(normalizedPrefix)) {
+      if (contextPathCovers(prefix, filePath)) {
         matches.push({ prefix: normalizedPrefix, context });
       }
     }

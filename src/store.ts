@@ -62,7 +62,7 @@ import { readFileSync, realpathSync, statSync, mkdirSync } from "node:fs";
 // Note: node:path resolve is not imported — we export our own cross-platform resolve()
 import fastGlob from "fast-glob";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { qmdHomedir } from "./paths.js";
+import { contextPathCovers, qmdHomedir } from "./paths.js";
 import {
   LlamaCpp,
   getDefaultLlamaCpp,
@@ -4609,13 +4609,11 @@ export function getContextForPath(db: Database, collectionName: string, path: st
 
   // Add all matching path contexts (from most general to most specific)
   if (coll.context) {
-    const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-
     // Collect all matching prefixes
     const matchingContexts: { prefix: string; context: string }[] = [];
     for (const [prefix, context] of Object.entries(coll.context)) {
       const normalizedPrefix = prefix.startsWith("/") ? prefix : `/${prefix}`;
-      if (normalizedPath.startsWith(normalizedPrefix)) {
+      if (contextPathCovers(prefix, path)) {
         matchingContexts.push({ prefix: normalizedPrefix, context });
       }
     }
@@ -4696,13 +4694,11 @@ export function getContextForFile(db: Database, filepath: string): string | null
 
   // Add all matching path contexts (from most general to most specific)
   if (coll.context) {
-    const normalizedPath = relativePath.startsWith("/") ? relativePath : `/${relativePath}`;
-
     // Collect all matching prefixes
     const matchingContexts: { prefix: string; context: string }[] = [];
     for (const [prefix, context] of Object.entries(coll.context)) {
       const normalizedPrefix = prefix.startsWith("/") ? prefix : `/${prefix}`;
-      if (normalizedPath.startsWith(normalizedPrefix)) {
+      if (contextPathCovers(prefix, relativePath)) {
         matchingContexts.push({ prefix: normalizedPrefix, context });
       }
     }
