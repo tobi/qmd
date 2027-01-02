@@ -3069,6 +3069,30 @@ describe("Reindex Collection", () => {
     test("character classes are not decomposed", async () => {
       expect(await scan(["east.md", nfc("été.md")], nfc("[é]*.md"))).toEqual([nfc("été.md")]);
     });
+
+    test("a negated group does not match the name it excludes", async () => {
+      const files = [nfc("초안.md"), nfc("메모.md")];
+      for (const mask of ["**/!(초안).md", "!(초안).md", "@(!(초안)).md", "(?!초안)*.md"]) {
+        expect(await scan(files, nfc(mask)), mask).toEqual([nfc("메모.md")]);
+      }
+      expect(await scan([nfc("공개/a.md"), nfc("비공개/b.md")], "**/*.md", [nfc("!(공개)/**")])).toEqual([nfc("공개/a.md")]);
+    });
+
+    // Decomposed, `하*` is also a prefix of 한: the wildcard takes the final consonant.
+    test("a wildcard does not match part of a decomposed character", async () => {
+      const files = [nfd("한글.md"), nfd("하늘.md")];
+      expect(await scan(files, nfc("하*.md"))).toEqual([nfd("하늘.md")]);
+      expect(await scan(files, "**/*.md", [nfc("하*")])).toEqual([nfd("한글.md")]);
+      expect(await scan(files, `**/*.md,!${nfc("하*")}`)).toEqual([nfd("한글.md")]);
+    });
+
+    test("ignore rules of every shape exclude NFD names", async () => {
+      const files = [nfd("비공개/x/a.md"), "b.md"];
+      for (const rule of ["비공개", "비공개/", "{비공개,tmp}", "./비공개/**", "**/비공개/**", "비공개//**", "!비공개/**"]) {
+        const typed = await scan(files.map(nfc), "**/*.md", [nfc(rule)]);
+        expect((await scan(files, "**/*.md", [nfc(rule)])).map(nfc), rule).toEqual(typed);
+      }
+    });
   });
 
   test("leaves the index unchanged when the collection root is missing", async () => {

@@ -56,6 +56,7 @@ import {
   type VectorMigrationProgress,
 } from "./store-migrations.js";
 import type { Database, SQLiteValue } from "./db.js";
+import { basename } from "node:path";
 import picomatch from "picomatch";
 import { createHash } from "crypto";
 import { readFileSync, realpathSync, statSync, mkdirSync } from "node:fs";
@@ -161,25 +162,48 @@ function globNormalizationVariants(pattern: string): string[] {
 }
 
 /**
+ * Match a file against glob patterns with both sides in NFC.
+ *
+ * Globbing with a decomposed pattern is not enough on its own: `!(é)` in NFD
+ * accepts an NFC `é`, and `하*` in NFD also accepts 한. Patterns without
+ * another form are dropped, since the glob as typed already covers them.
+ */
+function nfcGlobMatcher(collectionPath: string, patterns: string[], dot: boolean): (file: string) => boolean {
+  const matchers = patterns
+    .filter(p => globNormalizationVariants(p).length > 0)
+    .map(p => p.normalize("NFC"))
+    .map(p => ({ absolute: isAbsolutePath(p), isMatch: picomatch(p, { dot }) }));
+  return file => matchers.some(({ absolute, isMatch }) =>
+    isMatch((absolute ? resolve(collectionPath, file) : file).normalize("NFC")));
+}
+
+/**
  * List a collection's files, matching mask and ignore patterns regardless of
  * the Unicode normalization form of the names on disk. Returned paths are not
  * normalized, so they can be opened on normalization-sensitive filesystems.
  */
 export async function globCollectionFiles(collectionPath: string, mask: string, ignore: string[]): Promise<string[]> {
   const patterns = splitGlobMask(mask);
-  const negated = patterns.filter(p => p.startsWith("!"));
-  const allNegated = [...negated, ...negated.flatMap(globNormalizationVariants)];
-  const positive = patterns.filter(p => !p.startsWith("!"));
   const options = {
     cwd: collectionPath,
     onlyFiles: true,
     followSymbolicLinks: false,
     dot: false,
-    ignore: [...ignore, ...ignore.flatMap(globNormalizationVariants)],
+    ignore,
   };
 
-  const files: string[] = await fastGlob([...positive, ...allNegated], options);
-  const variants = positive.flatMap(globNormalizationVariants);
+  // Let fast-glob expand braces and sort out `!` patterns, so both matchers see
+  // what it matches with. Like fast-glob, a rule that ends in a plain name also
+  // excludes everything below a directory of that name.
+  const tasks = fastGlob.generateTasks(patterns, options);
+  const excluded = [...new Set(tasks.flatMap(task => task.negative))]
+    .flatMap(p => fastGlob.isDynamicPattern(basename(p)) ? [p] : [p, `${p.replace(/\/$/, "")}/**`]);
+  const isExcluded = nfcGlobMatcher(collectionPath, excluded, true);
+  const isIncluded = nfcGlobMatcher(collectionPath, tasks.flatMap(task => task.positive), false);
+
+  const files = (await fastGlob(patterns, options)).filter(file => !isExcluded(file));
+  const isNegated = (p: string): boolean => p.startsWith("!") && p[1] !== "(";
+  const variants = patterns.filter(p => !isNegated(p)).flatMap(globNormalizationVariants);
   if (variants.length === 0) return files;
 
   // On a normalization-insensitive filesystem (APFS) `é/*.md` opens the same
@@ -194,7 +218,8 @@ export async function globCollectionFiles(collectionPath: string, mask: string, 
     const key = file.normalize("NFC");
     byNfc.set(key, [...(byNfc.get(key) ?? []), file]);
   }
-  for (const file of await fastGlob([...variants, ...allNegated], options)) {
+  for (const file of await fastGlob([...variants, ...patterns.filter(isNegated)], options)) {
+    if (!isIncluded(file) || isExcluded(file)) continue;
     const key = file.normalize("NFC");
     const known = byNfc.get(key) ?? [];
     if (known.includes(file)) continue;
@@ -6251,10 +6276,10 @@ function normalizeLookupPathForIgnore(path: string): string {
 }
 
 function matchesIgnoreRule(relativePath: string, rule: string): boolean {
-  const normalizedPath = relativePath.replace(/\\/g, '/').replace(/^\/+/, '').normalize('NFC');
-  const normalizedRule = rule.replace(/\\/g, '/').replace(/^\/+/, '').normalize('NFC');
-  const isMatch = picomatch(normalizedRule, { dot: true });
-  return isMatch(normalizedPath);
+  const normalizedPath = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const normalizedRule = rule.replace(/\\/g, '/').replace(/^\/+/, '');
+  return picomatch(normalizedRule, { dot: true })(normalizedPath)
+    || picomatch(normalizedRule.normalize('NFC'), { dot: true })(normalizedPath.normalize('NFC'));
 }
 
 function getIgnoredLookupMatch(db: Database, query: string): DocumentExcludedByIgnore | null {
