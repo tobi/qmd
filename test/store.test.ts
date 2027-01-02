@@ -70,6 +70,7 @@ import {
   _resetProductionModeForTesting,
   hybridQuery,
   structuredSearch,
+  selectBestChunkIndex,
   searchVec,
   vectorSearchQuery,
   type Store,
@@ -7408,5 +7409,168 @@ describe("isDocid", () => {
 
   test("rejects paths that look like hex with extensions", () => {
     expect(isDocid("abc123.md")).toBe(false);
+  });
+});
+
+describe("Vector-matched chunk selection (#1137)", () => {
+  test("reciprocalRankFusion carries nearest vector chunkPos across FTS and vector lists", () => {
+    const ftsList: RankedResult[] = [
+      { file: "qmd://docs/guide.md", displayPath: "docs/guide.md", title: "Guide", body: "body", score: 0.95 },
+      { file: "qmd://docs/fts-only.md", displayPath: "docs/fts-only.md", title: "FTS Only", body: "body", score: 0.8 },
+    ];
+    const vecOriginal: RankedResult[] = [
+      { file: "qmd://docs/guide.md", displayPath: "docs/guide.md", title: "Guide", body: "body", score: 0.72, chunkPos: 1200 },
+    ];
+    const vecExpanded: RankedResult[] = [
+      { file: "qmd://docs/guide.md", displayPath: "docs/guide.md", title: "Guide", body: "body", score: 0.89, chunkPos: 4800 },
+    ];
+    const vecWeaker: RankedResult[] = [
+      { file: "qmd://docs/guide.md", displayPath: "docs/guide.md", title: "Guide", body: "body", score: 0.55, chunkPos: 200 },
+    ];
+
+    const fused = reciprocalRankFusion([ftsList, vecOriginal, vecExpanded, vecWeaker], [2.0, 2.0, 1.0, 1.0]);
+    const guide = fused.find(r => r.file === "qmd://docs/guide.md");
+    const ftsOnly = fused.find(r => r.file === "qmd://docs/fts-only.md");
+
+    expect(guide?.chunkPos).toBe(4800);
+    expect(ftsOnly?.chunkPos).toBeUndefined();
+  });
+
+  test("selectBestChunkIndex prefers containing vector chunk over common-word overlap and breaks overlap ties by start proximity", () => {
+    const chunks = [
+      { text: "should how which something intro ".repeat(10), pos: 0 },
+      { text: "overlap tail ".repeat(5) + "target section content", pos: 280 },
+      { text: "target section content with full context", pos: 340 },
+    ];
+
+    // vectorChunkPos = 350 falls inside both chunk 1 [280, 367) and chunk 2 [340, 380).
+    // Chunk 2 starts closest to 350 (offset 10 vs 70), keeping the full matched passage intact.
+    expect(selectBestChunkIndex(chunks, ["should", "how", "which", "something"], [], 350)).toBe(2);
+
+    // Out-of-range vectorChunkPos (e.g. beyond BODY_CAP_CHARS) falls back to lexical overlap.
+    expect(selectBestChunkIndex(chunks, ["should", "how", "which"], [], 99999)).toBe(0);
+
+    // No vectorChunkPos preserves existing lexical + intent scoring.
+    expect(selectBestChunkIndex(chunks, ["target"], ["context"])).toBe(2);
+  });
+
+  test("hybridQuery uses vector-matched chunkPos for reranking and snippets when word overlap disagrees", async () => {
+    const store = await createTestStore();
+    const model = "hf:ggml-org/embeddinggemma-300M-GGUF/embeddinggemma-300M-Q8_0.gguf";
+
+    // Build a multi-chunk document where chunk 0 repeats common query words ("should", "which", "handle")
+    // while the real semantic answer sits in a later chunk with zero query-word overlap.
+    const fillerTop = ("# Overview\n\nYou should decide which process to handle carefully.\n\n").repeat(80);
+    const fillerMid = ("## General Notes\n\nUnrelated filler paragraph about pencils and desks.\n\n").repeat(70);
+    const answerSection = "## Lamp Calibration\n\nToggle the tungsten filament switch to enable nocturnal illumination.\n";
+    const fullBody = fillerTop + fillerMid + answerSection;
+    const answerPos = fullBody.indexOf(answerSection);
+    expect(answerPos).toBeGreaterThan(4000);
+
+    const vecHit: SearchResult = {
+      filepath: "qmd://notes/manual.md",
+      displayPath: "notes/manual.md",
+      title: "Manual",
+      hash: "abc123def456",
+      docid: "abc123",
+      collectionName: "notes",
+      modifiedAt: "2027-01-01T00:00:00Z",
+      bodyLength: fullBody.length,
+      body: fullBody,
+      context: null,
+      score: 0.91,
+      source: "vec",
+      chunkPos: answerPos,
+    };
+
+    const rerankSpy = vi.fn(async (_q: string, docs: { file: string; text: string }[]) =>
+      docs.map(d => ({ file: d.file, score: 0.9 }))
+    );
+
+    store.db.exec(`CREATE TABLE ${VEC_TABLE} (collection_id INTEGER, embedding BLOB)`);
+    store.llm = {
+      embedModelName: model,
+      embedBatch: vi.fn(async (texts: string[]) => texts.map(() => ({ embedding: [1, 0, 0], model }))),
+    } as any;
+    store.searchVec = vi.fn(async () => [vecHit]) as any;
+    store.searchFTS = vi.fn(() => [{
+      ...vecHit,
+      source: "fts" as const,
+      chunkPos: undefined,
+      score: 0.5,
+    }]) as any;
+    store.expandQuery = vi.fn(async () => []) as any;
+    store.rerank = rerankSpy as any;
+
+    try {
+      const results = await hybridQuery(store, "which knob should handle nighttime lighting", {
+        limit: 5,
+        minScore: 0,
+      });
+
+      expect(results.length).toBe(1);
+      expect(results[0]!.bestChunk).toContain("tungsten filament switch");
+      expect(results[0]!.bestChunkPos).toBeGreaterThan(0);
+      expect(rerankSpy).toHaveBeenCalledTimes(1);
+      expect(rerankSpy.mock.calls[0]?.[1]?.[0]?.text).toContain("tungsten filament switch");
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("structuredSearch preserves nearest vector chunkPos for non-space-delimited queries", async () => {
+    const store = await createTestStore();
+    const model = "hf:ggml-org/embeddinggemma-300M-GGUF/embeddinggemma-300M-Q8_0.gguf";
+
+    const intro = ("# 说明文档\n\n这是文档开头的通用介绍段落，不包含目标配置说明。\n\n").repeat(160);
+    const target = "## 夜间照明设置\n\n在控制面板中打开钨丝灯开关即可启用夜间模式。\n";
+    const fullBody = intro + target;
+    const targetPos = fullBody.indexOf(target);
+    expect(targetPos).toBeGreaterThan(4000);
+
+    const makeVecHit = (score: number, chunkPos: number): SearchResult => ({
+      filepath: "qmd://notes/zh.md",
+      displayPath: "notes/zh.md",
+      title: "说明文档",
+      hash: "zh1234567890",
+      docid: "zh1234",
+      collectionName: "notes",
+      modifiedAt: "2027-01-01T00:00:00Z",
+      bodyLength: fullBody.length,
+      body: fullBody,
+      context: null,
+      score,
+      source: "vec",
+      chunkPos,
+    });
+
+    let call = 0;
+    store.db.exec(`CREATE TABLE ${VEC_TABLE} (collection_id INTEGER, embedding BLOB)`);
+    store.llm = {
+      embedModelName: model,
+      embedBatch: vi.fn(async (texts: string[]) => texts.map(() => ({ embedding: [1, 0, 0], model }))),
+    } as any;
+    store.searchVec = vi.fn(async () => {
+      call += 1;
+      // First vec query hits intro with weaker score; second hits target section with higher score.
+      return [call === 1 ? makeVecHit(0.62, 0) : makeVecHit(0.93, targetPos)];
+    }) as any;
+
+    try {
+      const results = await structuredSearch(
+        store,
+        [
+          { type: "vec", query: "如何开启夜间模式？" },
+          { type: "hyde", query: "控制面板夜间模式开关" },
+        ],
+        { limit: 5, minScore: 0, skipRerank: true }
+      );
+
+      expect(results.length).toBe(1);
+      expect(results[0]!.bestChunk).toContain("钨丝灯开关");
+      expect(results[0]!.bestChunkPos).toBeGreaterThan(0);
+    } finally {
+      await cleanupTestDb(store);
+    }
   });
 });
