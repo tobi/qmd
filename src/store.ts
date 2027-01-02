@@ -3300,6 +3300,7 @@ export type RankedResult = {
   title: string;
   body: string;
   score: number;
+  chunkPos?: number;
 };
 
 export type RRFContributionTrace = {
@@ -6065,7 +6066,13 @@ export function reciprocalRankFusion(
   weights: number[] = [],
   k: number = 60
 ): RankedResult[] {
-  const scores = new Map<string, { result: RankedResult; rrfScore: number; topRank: number }>();
+  const scores = new Map<string, {
+    result: RankedResult;
+    rrfScore: number;
+    topRank: number;
+    chunkPos?: number;
+    bestVecScore: number;
+  }>();
 
   for (let listIdx = 0; listIdx < resultLists.length; listIdx++) {
     const list = resultLists[listIdx];
@@ -6081,11 +6088,17 @@ export function reciprocalRankFusion(
       if (existing) {
         existing.rrfScore += rrfContribution;
         existing.topRank = Math.min(existing.topRank, rank);
+        if (result.chunkPos !== undefined && (existing.chunkPos === undefined || result.score > existing.bestVecScore)) {
+          existing.chunkPos = result.chunkPos;
+          existing.bestVecScore = result.score;
+        }
       } else {
         scores.set(result.file, {
           result,
           rrfScore: rrfContribution,
           topRank: rank,
+          chunkPos: result.chunkPos,
+          bestVecScore: result.chunkPos !== undefined ? result.score : Number.NEGATIVE_INFINITY,
         });
       }
     }
@@ -6102,7 +6115,11 @@ export function reciprocalRankFusion(
 
   return Array.from(scores.values())
     .sort((a, b) => b.rrfScore - a.rrfScore)
-    .map(e => ({ ...e.result, score: e.rrfScore }));
+    .map(e => ({
+      ...e.result,
+      score: e.rrfScore,
+      ...(e.chunkPos !== undefined ? { chunkPos: e.chunkPos } : {}),
+    }));
 }
 
 /**
@@ -6954,6 +6971,56 @@ export function getHybridRrfWeights(rankedListMeta: RankedListMeta[]): number[] 
  * 7. Position-aware score blending (RRF rank × reranker score)
  * 8. Dedup by file, filter by minScore, slice to limit
  */
+/**
+ * Pick the best query-time chunk index for reranking and snippet extraction.
+ * When vector search matched a chunk position, prefer the query-time chunk
+ * containing that offset (breaking overlap ties in favor of the chunk starting
+ * closest to vectorChunkPos so the matched passage stays intact). Falls back to
+ * lexical query + intent term overlap when no vector chunk position is present
+ * or none of the chunks contain it.
+ */
+export function selectBestChunkIndex(
+  chunks: readonly { text: string; pos: number }[],
+  queryTerms: readonly string[],
+  intentTerms: readonly string[],
+  vectorChunkPos?: number,
+): number {
+  if (chunks.length === 0) return 0;
+
+  if (vectorChunkPos !== undefined && vectorChunkPos >= 0) {
+    let bestContainingIdx = -1;
+    let bestOffset = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i]!;
+      const end = chunk.pos + chunk.text.length;
+      if (vectorChunkPos >= chunk.pos && vectorChunkPos < end) {
+        const offset = vectorChunkPos - chunk.pos;
+        if (offset < bestOffset) {
+          bestOffset = offset;
+          bestContainingIdx = i;
+        }
+      }
+    }
+    if (bestContainingIdx !== -1) {
+      return bestContainingIdx;
+    }
+  }
+
+  // Fallback: pick chunk with most keyword overlap (default: first chunk)
+  // Intent terms contribute at INTENT_WEIGHT_CHUNK (0.5) relative to query terms (1.0)
+  let bestIdx = 0;
+  let bestScore = -1;
+  for (let i = 0; i < chunks.length; i++) {
+    const chunkLower = chunks[i]!.text.toLowerCase();
+    let score = queryTerms.reduce((acc, term) => acc + (chunkLower.includes(term) ? 1 : 0), 0);
+    for (const term of intentTerms) {
+      if (chunkLower.includes(term)) score += INTENT_WEIGHT_CHUNK;
+    }
+    if (score > bestScore) { bestScore = score; bestIdx = i; }
+  }
+  return bestIdx;
+}
+
 export async function hybridQuery(
   store: Store,
   query: string,
@@ -7074,6 +7141,7 @@ export async function hybridQuery(
         rankedLists.push(vecResults.map(r => ({
           file: r.filepath, displayPath: r.displayPath,
           title: r.title, body: r.body || "", score: r.score,
+          ...(r.chunkPos !== undefined ? { chunkPos: r.chunkPos } : {}),
         })));
         rankedListMeta.push({
           source: "vec",
@@ -7120,18 +7188,7 @@ export async function hybridQuery(
     signal?.throwIfAborted();
     if (chunks.length === 0) continue;
 
-    // Pick chunk with most keyword overlap (fallback: first chunk)
-    // Intent terms contribute at INTENT_WEIGHT_CHUNK (0.5) relative to query terms (1.0)
-    let bestIdx = 0;
-    let bestScore = -1;
-    for (let i = 0; i < chunks.length; i++) {
-      const chunkLower = chunks[i]!.text.toLowerCase();
-      let score = queryTerms.reduce((acc, term) => acc + (chunkLower.includes(term) ? 1 : 0), 0);
-      for (const term of intentTerms) {
-        if (chunkLower.includes(term)) score += INTENT_WEIGHT_CHUNK;
-      }
-      if (score > bestScore) { bestScore = score; bestIdx = i; }
-    }
+    const bestIdx = selectBestChunkIndex(chunks, queryTerms, intentTerms, cand.chunkPos);
 
     docChunkMap.set(cand.file, { chunks, bestIdx });
   }
@@ -7491,6 +7548,7 @@ export async function structuredSearch(
           rankedLists.push(vecResults.map(r => ({
             file: r.filepath, displayPath: r.displayPath,
             title: r.title, body: r.body || "", score: r.score,
+            ...(r.chunkPos !== undefined ? { chunkPos: r.chunkPos } : {}),
           })));
           rankedListMeta.push({
             source: "vec",
@@ -7531,18 +7589,7 @@ export async function structuredSearch(
     signal?.throwIfAborted();
     if (chunks.length === 0) continue;
 
-    // Pick chunk with most keyword overlap
-    // Intent terms contribute at INTENT_WEIGHT_CHUNK (0.5) relative to query terms (1.0)
-    let bestIdx = 0;
-    let bestScore = -1;
-    for (let i = 0; i < chunks.length; i++) {
-      const chunkLower = chunks[i]!.text.toLowerCase();
-      let score = queryTerms.reduce((acc, term) => acc + (chunkLower.includes(term) ? 1 : 0), 0);
-      for (const term of intentTerms) {
-        if (chunkLower.includes(term)) score += INTENT_WEIGHT_CHUNK;
-      }
-      if (score > bestScore) { bestScore = score; bestIdx = i; }
-    }
+    const bestIdx = selectBestChunkIndex(chunks, queryTerms, intentTerms, cand.chunkPos);
 
     docChunkMap.set(cand.file, { chunks, bestIdx });
   }
