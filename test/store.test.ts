@@ -9,9 +9,10 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 import { openDatabase, loadSqliteVec, isBun } from "../src/db.js";
 import type { Database, SQLiteValue } from "../src/db.js";
+import { statSync } from "node:fs";
 import { unlink, mkdtemp, rmdir, writeFile, rm, mkdir, rename, chmod, readFile, symlink, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import YAML from "yaml";
@@ -77,6 +78,8 @@ import {
   type SearchResult,
   type RankedResult,
   type RankedListMeta,
+  globCollectionFiles,
+  type GlobFileSystem,
 } from "../src/store.js";
 import type { CollectionConfig } from "../src/collections.js";
 import { LEGACY_VEC_TABLE, VEC_COLLECTION_IDS_TABLE, VEC_ROWS_TABLE, VEC_TABLE, deletePartitionRows, resolveCollectionId, vecInteger } from "../src/vec-layout.js";
@@ -3087,11 +3090,105 @@ describe("Reindex Collection", () => {
     });
 
     test("ignore rules of every shape exclude NFD names", async () => {
-      const files = [nfd("비공개/x/a.md"), "b.md"];
-      for (const rule of ["비공개", "비공개/", "{비공개,tmp}", "./비공개/**", "**/비공개/**", "비공개//**", "!비공개/**"]) {
-        const typed = await scan(files.map(nfc), "**/*.md", [nfc(rule)]);
-        expect((await scan(files, "**/*.md", [nfc(rule)])).map(nfc), rule).toEqual(typed);
+      const files = ["비공개/x/a.md", "b.md"];
+      const kept: Record<string, string[]> = {
+        "비공개": ["b.md"],
+        "비공개/": ["b.md", "비공개/x/a.md"], // fast-glob ignores nothing for `dir/`
+        "{비공개,tmp}": ["b.md"],
+        "./비공개/**": ["b.md"],
+        "**/비공개/**": ["b.md"],
+        "비공개//**": ["b.md"],
+        "!비공개/**": ["b.md"],
+      };
+      for (const [rule, expected] of Object.entries(kept)) {
+        for (const form of [nfc, nfd]) {
+          expect(await scan(files.map(form), "**/*.md", [nfc(rule)]), rule).toEqual(expected.map(form));
+        }
       }
+    });
+
+    // Each of these keeps the file when written in ASCII, so it must here too.
+    test("ignore rules mean the same as in ASCII when everything is NFC", async () => {
+      const a = nfc("비공개/a.md");
+      const b = nfc("비공개/s/b.md");
+      const paren = nfc("초안(1).md");
+      expect(await scan([a, "b.md"], "**/*.md", [nfc("비공개/")])).toEqual(["b.md", a]);
+      expect(await scan([a, b], nfc("비공개/**/*.md"), [nfc("비공개")])).toEqual([a, b]);
+      expect(await scan([a], a, [nfc("비공개")])).toEqual([a]);
+      expect(await scan([a], nfc("비공개/**/*.md,!비공개"))).toEqual([a]);
+      expect(await scan([paren, "b.md"], "**/*.md", [paren])).toEqual(["b.md", paren]);
+    });
+
+    test("classes, `?` and mixed-form paths match by character", async () => {
+      expect(await scan([nfd("한글/é.md"), nfd("한글/o.md")], nfc("**/한글/*.md"), [nfc("**/[éx].md")])).toEqual([nfd("한글/o.md")]);
+      expect(await scan([nfd("회의.md")], nfc("회?.md"))).toEqual([nfd("회의.md")]);
+      expect(await scan([`${nfd("회의")}/${nfc("정리.md")}`], nfc("**/회의/정리*.md"))).toEqual([`${nfd("회의")}/${nfc("정리.md")}`]);
+    });
+
+    test("ASCII patterns see the names as stored", async () => {
+      expect(await scan([nfd("café.md")], "cafe*.md")).toEqual([nfd("café.md")]);
+    });
+
+    // APFS opens either form, so Linux behavior is checked with a file system
+    // that only knows the exact names it was given.
+    describe("on a normalization-sensitive file system", () => {
+      const fileStats = statSync(fileURLToPath(import.meta.url));
+      const dirStats = statSync(tmpdir());
+
+      function exactFs(files: string[]): GlobFileSystem {
+        const dirs = new Map<string, Map<string, boolean>>([["/", new Map()]]);
+        for (const file of files) {
+          const parts = `/vault/${file}`.split("/").slice(1);
+          let dir = "/";
+          parts.forEach((name, i) => {
+            const isFile = i === parts.length - 1;
+            dirs.get(dir)!.set(name, isFile);
+            dir = join(dir, name);
+            if (!isFile && !dirs.has(dir)) dirs.set(dir, new Map());
+          });
+        }
+        const missing = (path: string) => Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
+        const entry = (name: string, isFile: boolean) =>
+          Object.assign(Object.create(isFile ? fileStats : dirStats), { name });
+        return {
+          readdir: async (path) => {
+            const names = dirs.get(path);
+            if (!names) throw missing(path);
+            return [...names].map(([name, isFile]) => entry(name, isFile));
+          },
+          lstat: async (path) => {
+            const isFile = dirs.get(dirname(path))?.get(basename(path));
+            if (isFile === undefined) throw missing(path);
+            return entry(basename(path), isFile);
+          },
+        };
+      }
+      const glob = async (files: string[], mask: string, ignore: string[] = []) =>
+        (await globCollectionFiles("/vault", mask, ignore, exactFs(files))).sort();
+
+      for (const [disk, typed, label] of [[nfd, nfc, "NFC pattern, NFD names"], [nfc, nfd, "NFD pattern, NFC names"], [nfd, nfd, "both NFD"], [nfc, nfc, "both NFC"]] as const) {
+        test(`opens folders and fixed paths named in the mask: ${label}`, async () => {
+          const files = ["회의/정리/a.md", "회의/b.md", "other.md"].map(disk);
+          expect(await glob(files, typed("회의/**/*.md"))).toEqual([files[0], files[1]].sort());
+          expect(await glob(files, typed("회의/정리/a.md"))).toEqual([files[0]]);
+          expect(await glob(files, typed("**/*.md"), [typed("회의/정리/**")])).toEqual([files[1], files[2]].sort());
+          expect(await glob(files, typed("없음/a.md,없음/*.md"))).toEqual([]);
+        });
+      }
+
+      test("keeps both of two names that differ only in form", async () => {
+        const files = [nfc("회의/a.md"), nfd("회의/b.md"), nfc("정리.md"), nfd("정리.md")];
+        expect(await glob(files, nfc("**/*.md,회의/*.md,정리.md"))).toEqual([...files].sort());
+        expect(await glob(files, nfc("정리.md"))).toEqual([files[2], files[3]].sort());
+        expect(await glob(files, "**/*.md", [nfc("회의/**")])).toEqual([files[2], files[3]].sort());
+      });
+
+      test("finds a collection whose own path is NFD", async () => {
+        const root = `/vault/${nfd("노트")}`;
+        const files = exactFs([nfd("노트/회의/a.md")]);
+        expect(await globCollectionFiles(root, nfc("회의/*.md"), [], files)).toEqual([nfd("회의/a.md")]);
+        expect(await globCollectionFiles(root, "**/*.md", [nfc(`${root}/회의/**`)], files)).toEqual([]);
+      });
     });
   });
 
