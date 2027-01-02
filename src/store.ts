@@ -56,9 +56,11 @@ import {
   type VectorMigrationProgress,
 } from "./store-migrations.js";
 import type { Database, SQLiteValue } from "./db.js";
+import { dirname, relative } from "node:path";
 import picomatch from "picomatch";
 import { createHash } from "crypto";
-import { readFileSync, realpathSync, statSync, mkdirSync } from "node:fs";
+import { readFileSync, realpathSync, statSync, mkdirSync, type Dirent, type Stats } from "node:fs";
+import * as fsPromises from "node:fs/promises";
 // Note: node:path resolve is not imported — we export our own cross-platform resolve()
 import fastGlob from "fast-glob";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -146,6 +148,81 @@ export function splitGlobMask(mask: string): string[] {
   const trimmed = current.trim();
   if (trimmed) parts.push(trimmed);
   return parts.length > 0 ? parts : [mask];
+}
+
+/** The calls fast-glob makes to list a collection. Replaceable for tests. */
+export type GlobFileSystem = {
+  readdir(dir: string, options: { withFileTypes: true }): Promise<Dirent[]>;
+  lstat(path: string): Promise<Stats>;
+};
+
+/** Whether any pattern has a character with distinct NFC and NFD forms. */
+function dependsOnNormalization(patterns: string[]): boolean {
+  return patterns.some(p => p.normalize("NFC") !== p.normalize("NFD"));
+}
+
+/**
+ * List a collection's files, matching mask and ignore patterns regardless of
+ * the Unicode normalization form of the names on disk.
+ *
+ * Patterns are usually typed in NFC, while file names on macOS are often NFD.
+ * fast-glob is given the patterns and the names in NFC, so it alone decides
+ * what matches. Returned paths are spelled as on disk, so they can be opened
+ * on normalization-sensitive filesystems.
+ */
+export async function globCollectionFiles(
+  collectionPath: string, mask: string, ignore: string[], fs: GlobFileSystem = fsPromises,
+): Promise<string[]> {
+  const patterns = splitGlobMask(mask);
+  const options = { cwd: collectionPath, onlyFiles: true, followSymbolicLinks: false, dot: false, ignore };
+  if (!dependsOnNormalization([...patterns, ...ignore])) return fastGlob(patterns, options);
+
+  // NFC path -> its spellings on disk. There are several only when names that
+  // differ just in form sit side by side, which Linux allows.
+  const root = resolve(collectionPath).normalize("NFC");
+  const onDisk = new Map([[root, new Set([collectionPath])]]);
+
+  const spellings = async (path: string): Promise<string[]> => {
+    const parent = dirname(path);
+    // fast-glob opens a folder or file named in the mask without listing its parent.
+    if (!onDisk.has(path) && parent !== path) await list(parent).catch(() => {});
+    return [...(onDisk.get(path) ?? [path])];
+  };
+  const list = async (dir: string): Promise<Dirent[]> => {
+    const entries: Dirent[] = [];
+    for (const actualDir of await spellings(dir)) {
+      for (const entry of await fs.readdir(actualDir, { withFileTypes: true })) {
+        const actual = resolve(actualDir, entry.name);
+        entry.name = entry.name.normalize("NFC");
+        const path = resolve(dir, entry.name);
+        onDisk.set(path, (onDisk.get(path) ?? new Set()).add(actual));
+        entries.push(entry);
+      }
+    }
+    return entries;
+  };
+
+  // fast-glob passes its callback as the last argument.
+  const settle = <T>(result: Promise<T>, args: unknown[]): void => {
+    const done = args.at(-1) as (error: Error | null, value?: T) => void;
+    result.then(value => done(null, value), done);
+  };
+
+  const files = await fastGlob(patterns.map(p => p.normalize("NFC")), {
+    ...options,
+    cwd: root,
+    ignore: ignore.map(p => p.normalize("NFC")),
+    fs: {
+      readdir: (dir: string, ...args: unknown[]) => settle(list(resolve(dir)), args),
+      lstat: (path: string, ...args: unknown[]) =>
+        settle(spellings(resolve(path)).then(([actual = path]) => fs.lstat(actual)), args),
+    },
+  });
+  return files.flatMap(file => {
+    const path = resolve(root, file);
+    return [...(onDisk.get(path) ?? [path])].map(actual =>
+      actual === path ? file : isAbsolutePath(file) ? actual : relative(collectionPath, actual));
+  });
 }
 
 export const DEFAULT_MULTI_GET_MAX_BYTES = 64 * 1024; // 64KB
@@ -2228,13 +2305,7 @@ async function reindexCollectionIn(
     };
   }
 
-  const allFiles: string[] = await fastGlob(splitGlobMask(globPattern), {
-    cwd: collectionPath,
-    onlyFiles: true,
-    followSymbolicLinks: false,
-    dot: false,
-    ignore: allIgnore,
-  });
+  const allFiles: string[] = await globCollectionFiles(collectionPath, globPattern, allIgnore);
   // Filter hidden files/folders
   const files = allFiles.filter(file => {
     const parts = file.split("/");
@@ -6195,9 +6266,10 @@ function normalizeLookupPathForIgnore(path: string): string {
   return normalized;
 }
 
-function matchesIgnoreRule(relativePath: string, rule: string): boolean {
-  const normalizedPath = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
-  const normalizedRule = rule.replace(/\\/g, '/').replace(/^\/+/, '');
+function matchesIgnoreRule(relativePath: string, rule: string, normalize: boolean): boolean {
+  const toForm = (s: string): string => normalize ? s.normalize('NFC') : s;
+  const normalizedPath = toForm(relativePath.replace(/\\/g, '/').replace(/^\/+/, ''));
+  const normalizedRule = toForm(rule.replace(/\\/g, '/').replace(/^\/+/, ''));
   const isMatch = picomatch(normalizedRule, { dot: true });
   return isMatch(normalizedPath);
 }
@@ -6210,6 +6282,8 @@ function getIgnoredLookupMatch(db: Database, query: string): DocumentExcludedByI
   for (const coll of collections) {
     if (!coll.ignore || coll.ignore.length === 0) continue;
 
+    // Compare the way the scan does.
+    const normalize = dependsOnNormalization([coll.pattern, ...coll.ignore]);
     const candidates: string[] = [];
 
     if (parsedVirtual) {
@@ -6228,7 +6302,7 @@ function getIgnoredLookupMatch(db: Database, query: string): DocumentExcludedByI
 
     for (const candidate of candidates) {
       for (const rule of coll.ignore) {
-        if (matchesIgnoreRule(candidate, rule)) {
+        if (matchesIgnoreRule(candidate, rule, normalize)) {
           return {
             error: "excluded_by_ignore",
             query,
